@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
+- The `serve` page shows the size of the PhotoLibrary and of the PhotoInbox, measured in the background when it starts and after each archive run. Archive runs skip files already in the PhotoLibrary: with the new `nas.index_command` set (PhotoPrism `find`), each pending file's SHA-1 is checked against PhotoPrism's index before staging, and files already there are recorded as archived without being sent. The page reports how many. Stores take an `exclude` list of patterns (`*-WA[0-9]*` for file names, `Screenshots/` for folders): matching files are never archived, and the `serve` page shows how many each store filtered.
+
+### Added
+
+- The `serve` page shows the size of the PhotoLibrary and of the PhotoInbox, measured in the background when it starts and after each archive run. (#24)
+- Archive runs skip files already in the PhotoLibrary: with the new `nas.index_command` set (PhotoPrism `find`), each pending file's SHA-1 is checked against PhotoPrism's index before staging, and files already there are recorded as archived without being sent. The page reports how many. (#26)
+- Stores take an `exclude` list of patterns (`*-WA[0-9]*` for file names, `Screenshots/` for folders): matching files are never archived, and the `serve` page shows how many each store filtered. (#28)
+
 ## [0.6.0] - 2026-12-05
 
 - The `serve` and `edit` pages use a favicon of a person (head and shoulders) in place of the stock lofigui one.
