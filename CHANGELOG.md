@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
+- The `serve` and `edit` pages use a favicon of a person (head and shoulders) in place of the stock lofigui one.
+
+### Changed
+
+- The `serve` and `edit` pages use a favicon of a person (head and shoulders) in place of the stock lofigui one. (#22)
+
 ## [0.5.0] - 2026-12-05
 
 - `photo-importer serve` (and `task serve`): a local page showing where the PhotoLibrary is and how much of each store is not yet archived, with an Archive button that stages a store's unarchived media in the NAS PhotoInbox in batches and runs the configured import command (PhotoPrism `mv`) after each. Archived files are recorded in `archived.txt`. New config: `stores`, `nas.photo_library`, `nas.import_command`.

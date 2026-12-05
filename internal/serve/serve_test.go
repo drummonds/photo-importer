@@ -197,3 +197,19 @@ func TestStoreNamesMustBeUsable(t *testing.T) {
 		}
 	}
 }
+
+func TestFaviconIsThePersonSVG(t *testing.T) {
+	f := newFixture(t, true)
+	mustContain(t, f.page(t), `<link rel="icon" href="/favicon.svg" type="image/svg+xml">`)
+	for _, p := range []string{"/favicon.svg", "/favicon.ico"} {
+		resp, err := http.Get(f.ts.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if ct := resp.Header.Get("Content-Type"); resp.StatusCode != 200 || ct != "image/svg+xml" || !strings.Contains(string(b), "<title>Person</title>") {
+			t.Errorf("GET %s = %d %q, want the person SVG", p, resp.StatusCode, ct)
+		}
+	}
+}

@@ -24,6 +24,7 @@ import (
 	"git.bytestone.uk/hum3/lofigui"
 
 	"git.bytestone.uk/hum3/photo-importer/internal/deletions"
+	"git.bytestone.uk/hum3/photo-importer/internal/favicon"
 )
 
 // ThumbSize is the bounding box of a thumbnail in pixels.
@@ -65,7 +66,7 @@ func (e *Editor) Handler() http.Handler {
 	mux.HandleFunc("GET /file", e.file)
 	mux.HandleFunc("POST /delete", e.delete)
 	mux.HandleFunc("GET /queue", e.queue)
-	mux.HandleFunc("GET /favicon.ico", lofigui.ServeFavicon)
+	favicon.Register(mux)
 	mux.HandleFunc("GET /assets/bulma.min.css", lofigui.ServeBulma)
 	return mux
 }
@@ -383,6 +384,7 @@ const pageTemplate = `<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.title}}</title>
   <link rel="stylesheet" href="/assets/bulma.min.css">
+  ` + favicon.Link + `
   <style>
     .thumb { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: contain; background: #eee; cursor: pointer; }
     .placeholder { display: flex; align-items: center; justify-content: center; }

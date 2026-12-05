@@ -15,6 +15,7 @@ import (
 
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
 	"git.bytestone.uk/hum3/photo-importer/internal/dedupe"
+	"git.bytestone.uk/hum3/photo-importer/internal/favicon"
 )
 
 // Config is what the page manages.
@@ -74,7 +75,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.page)
 	mux.HandleFunc("POST /archive", s.archive)
 	mux.HandleFunc("POST /cancel", s.cancel)
-	mux.HandleFunc("GET /favicon.ico", lofigui.ServeFavicon)
+	favicon.Register(mux)
 	mux.HandleFunc("GET /assets/bulma.min.css", lofigui.ServeBulma)
 	return mux
 }
@@ -197,6 +198,7 @@ const pageTemplate = `<!DOCTYPE html>
   {{if .running}}<meta http-equiv="refresh" content="3">{{end}}
   <title>photo-importer</title>
   <link rel="stylesheet" href="/assets/bulma.min.css">
+  ` + favicon.Link + `
 </head>
 <body>
   <nav class="navbar is-light" role="navigation" aria-label="main navigation">
