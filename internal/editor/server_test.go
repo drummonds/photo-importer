@@ -274,3 +274,21 @@ func TestQueuePageListsPendingDeletions(t *testing.T) {
 		t.Errorf("navbar should show queue count in\n%s", body)
 	}
 }
+
+func TestFaviconIsThePersonSVG(t *testing.T) {
+	f := newFixture(t)
+	if _, page := f.get(t, "/"); !strings.Contains(page, `<link rel="icon" href="/favicon.svg" type="image/svg+xml">`) {
+		t.Error("page does not link /favicon.svg as its icon")
+	}
+	for _, p := range []string{"/favicon.svg", "/favicon.ico"} {
+		resp, err := http.Get(f.srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if ct := resp.Header.Get("Content-Type"); resp.StatusCode != 200 || ct != "image/svg+xml" || !strings.Contains(string(b), "<title>Person</title>") {
+			t.Errorf("GET %s = %d %q, want the person SVG", p, resp.StatusCode, ct)
+		}
+	}
+}
