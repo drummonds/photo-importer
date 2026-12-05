@@ -6,14 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-05
-
-- The `serve` page shows the size of the PhotoLibrary and of the PhotoInbox, measured in the background when it starts and after each archive run.
-
-### Added
-
-- The `serve` page shows the size of the PhotoLibrary and of the PhotoInbox, measured in the background when it starts and after each archive run. (#24)
-
 ## [0.6.0] - 2026-12-05
 
 - The `serve` and `edit` pages use a favicon of a person (head and shoulders) in place of the stock lofigui one.
