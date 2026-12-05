@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -26,6 +27,40 @@ import (
 type Store struct {
 	Name string
 	Path string
+
+	// Exclude patterns keep files out of the archive. A pattern without a
+	// slash is matched against file names; one ending in a slash against the
+	// names of the folders a file is beneath.
+	Exclude []string
+}
+
+// Validate reports a malformed exclude pattern.
+func (s Store) Validate() error {
+	for _, p := range s.Exclude {
+		if _, err := path.Match(strings.TrimSuffix(p, "/"), ""); err != nil || p == "" || p == "/" {
+			return fmt.Errorf("store %s: malformed exclude pattern %q", s.Name, p)
+		}
+	}
+	return nil
+}
+
+// filtered reports whether the store's exclude patterns match the file rel
+// (slash-separated, below the store).
+func (s Store) filtered(rel string) bool {
+	parts := strings.Split(rel, "/")
+	name, folders := parts[len(parts)-1], parts[:len(parts)-1]
+	for _, p := range s.Exclude {
+		if folder, ok := strings.CutSuffix(p, "/"); ok {
+			for _, f := range folders {
+				if m, _ := path.Match(folder, f); m {
+					return true
+				}
+			}
+		} else if m, _ := path.Match(p, name); m {
+			return true
+		}
+	}
+	return false
 }
 
 // File is a media file in a store.
@@ -42,7 +77,8 @@ var mediaExt = map[string]bool{
 
 // Status is how much of a store has been archived.
 type Status struct {
-	Media        int    // media files in the store
+	Filtered     int    // media files the store's exclude patterns match
+	Media        int    // the other media files in the store
 	Archived     int    // of those, how many the archive record holds
 	Pending      []File // the rest, sorted by path
 	PendingBytes int64
@@ -70,6 +106,10 @@ func Scan(store Store, rec *Record) (Status, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		if store.filtered(rel) {
+			st.Filtered++
+			return nil
+		}
 		st.Media++
 		if rec.Has(store, rel) {
 			st.Archived++

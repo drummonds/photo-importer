@@ -510,7 +510,7 @@ func runServe(args []string) int {
 	}
 	sc := serve.Config{Record: rec, Library: "not configured (nas.photo_library)"}
 	for _, s := range cfg.PhotoStores() {
-		sc.Stores = append(sc.Stores, archive.Store{Name: s.Name, Path: s.Path})
+		sc.Stores = append(sc.Stores, archive.Store{Name: s.Name, Path: s.Path, Exclude: s.Exclude})
 	}
 	inbox := nasInbox(cfg)
 	if cfg.NAS.PhotoLibrary != "" {

@@ -313,3 +313,55 @@ func TestRunChecksABatchAtATime(t *testing.T) {
 		t.Errorf("recorded %d, want the first batch's 2", f.rec.Len())
 	}
 }
+
+func TestScanFiltersByExcludePatterns(t *testing.T) {
+	f := newFixture(t,
+		"Camera/20260101_120000.jpg",
+		"Africa/IMG-20240219-WA0017.jpg", // WhatsApp name, any folder
+		"VID-20240219-WA0001.mp4",
+		"Screenshots/Screenshot_1.jpg", // folder, at any depth
+		"Old/Screenshots/deep/x.jpg",
+		"Camera/Screenshots.jpg",  // a file, not a folder, of that name
+		"Screenshots2/y.jpg",      // a different folder name
+		"Africa/notes-WA0001.txt", // not media: never counted
+	)
+	f.store.Exclude = []string{"*-WA[0-9]*", "Screenshots/"}
+	// One filtered file was archived by an earlier run: it is still only filtered.
+	if err := f.rec.Add(f.store, []string{"Africa/IMG-20240219-WA0017.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Scan(f.store, f.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Filtered != 4 || st.Media != 3 || st.Archived != 0 {
+		t.Errorf("Filtered = %d, Media = %d, Archived = %d; want 4, 3, 0", st.Filtered, st.Media, st.Archived)
+	}
+	want := []string{"Camera/20260101_120000.jpg", "Camera/Screenshots.jpg", "Screenshots2/y.jpg"}
+	if got := rels(st.Pending); !slices.Equal(got, want) {
+		t.Errorf("Pending = %q, want %q", got, want)
+	}
+}
+
+func TestRunNeverStagesFilteredFiles(t *testing.T) {
+	f := newFixture(t, "a.jpg", "IMG-20240219-WA0017.jpg", "Screenshots/s.jpg")
+	f.store.Exclude = []string{"*-WA[0-9]*", "Screenshots/"}
+	res, err := f.arch.Run(context.Background(), f.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.inLibrary(t); res.Archived != 1 || !slices.Equal(got, []string{"a.jpg"}) {
+		t.Errorf("Archived = %d, library holds %q; want only a.jpg", res.Archived, got)
+	}
+}
+
+func TestMalformedExcludePatternIsReported(t *testing.T) {
+	err := Store{Name: "phone", Exclude: []string{"*.jpg", "["}}.Validate()
+	if err == nil || !strings.Contains(err.Error(), `"["`) {
+		t.Errorf("Validate = %v, want an error naming the pattern", err)
+	}
+	if err := (Store{Name: "phone", Exclude: []string{"*-WA[0-9]*", "Screenshots/"}}).Validate(); err != nil {
+		t.Errorf("Validate rejected good patterns: %v", err)
+	}
+}
