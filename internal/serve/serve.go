@@ -16,6 +16,7 @@ import (
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
 	"git.bytestone.uk/hum3/photo-importer/internal/dedupe"
 	"git.bytestone.uk/hum3/photo-importer/internal/favicon"
+	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
 )
 
 // Config is what the page manages.
@@ -29,6 +30,10 @@ type Config struct {
 	// Archiver is nil until the NAS is configured; the page then explains
 	// what to set and offers no archiving.
 	Archiver *archive.Archiver
+
+	// Inbox is the PhotoInbox the cleanup page tidies; nil until the NAS is
+	// configured.
+	Inbox *photoinbox.Inbox
 
 	// LibrarySize and InboxSize measure the PhotoLibrary and PhotoInbox.
 	// They are slow, so the server calls them in the background. Nil means
@@ -66,11 +71,15 @@ type Server struct {
 	bg        sync.WaitGroup // archive runs and size measurements under way
 	measuring sync.Mutex     // one round of measurements at a time
 
-	mu     sync.Mutex
-	sizes  [2]folderSize // PhotoLibrary, PhotoInbox
-	run    *run          // the run in progress, or nil
-	last   string        // outcome of the most recent finished run
-	failed bool          // whether that outcome was a failure
+	mu    sync.Mutex
+	sizes [2]folderSize // PhotoLibrary, PhotoInbox
+	run   *run          // the run in progress, or nil
+
+	listed        *photoinbox.Plan // the cleanup the page last listed, until it is used
+	cleanupMsg    string           // one-shot result of the last cleanup
+	cleanupFailed bool
+	last          string // outcome of the most recent finished run
+	failed        bool   // whether that outcome was a failure
 }
 
 // run is one archive in progress.
@@ -139,6 +148,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.page)
 	mux.HandleFunc("POST /archive", s.archive)
 	mux.HandleFunc("POST /cancel", s.cancel)
+	mux.HandleFunc("GET /cleanup", s.cleanupPage)
+	mux.HandleFunc("POST /cleanup", s.cleanup)
 	favicon.Register(mux)
 	mux.HandleFunc("GET /assets/bulma.min.css", lofigui.ServeBulma)
 	return mux
@@ -168,6 +179,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := s.ctrl.StateDict(r)
+	ctx["view"] = "archive"
 	ctx["stores"] = rows
 	ctx["library"] = s.cfg.Library
 	ctx["configured"] = s.cfg.Archiver != nil
@@ -245,6 +257,66 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// cleanupPage lists the PhotoInbox's junk-only folders and remembers the
+// listing, so that a request to remove them removes exactly what was shown.
+func (s *Server) cleanupPage(w http.ResponseWriter, r *http.Request) {
+	ctx := s.ctrl.StateDict(r)
+	ctx["view"] = "cleanup"
+	ctx["configured"] = s.cfg.Inbox != nil
+	var listed *photoinbox.Plan
+	if s.cfg.Inbox != nil {
+		ctx["inbox"] = s.cfg.Inbox.String()
+		plan, err := s.cfg.Inbox.Plan(r.Context())
+		switch {
+		case err != nil:
+			ctx["list_err"] = err.Error()
+		case len(plan.Folders) > 0:
+			listed = &plan
+			ctx["plan"] = plan
+			ctx["plan_size"] = dedupe.HumanSize(plan.Bytes)
+		}
+	}
+	s.mu.Lock()
+	s.listed = listed
+	ctx["running"] = s.run != nil
+	ctx["last"], ctx["failed"] = s.cleanupMsg, s.cleanupFailed
+	s.cleanupMsg, s.cleanupFailed = "", false
+	s.mu.Unlock()
+	if err := s.ctrl.RenderTemplate(w, ctx); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// cleanup removes what the cleanup page last listed.
+func (s *Server) cleanup(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Inbox == nil {
+		http.Error(w, "the PhotoInbox is not configured", http.StatusConflict)
+		return
+	}
+	s.mu.Lock()
+	if s.run != nil {
+		s.mu.Unlock()
+		http.Error(w, "an archive is running", http.StatusConflict)
+		return
+	}
+	plan := s.listed
+	s.listed = nil
+	s.mu.Unlock()
+
+	if plan != nil {
+		err := s.cfg.Inbox.Apply(r.Context(), *plan)
+		s.mu.Lock()
+		if err != nil {
+			s.cleanupMsg, s.cleanupFailed = "Cleanup failed: "+err.Error(), true
+		} else {
+			s.cleanupMsg = fmt.Sprintf("Removed %d folder(s) and %d junk file(s).", len(plan.Folders), len(plan.JunkFiles))
+		}
+		s.mu.Unlock()
+		s.measure()
+	}
+	http.Redirect(w, r, "/cleanup", http.StatusSeeOther)
+}
+
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.run != nil {
@@ -267,9 +339,41 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
 <body>
   <nav class="navbar is-light" role="navigation" aria-label="main navigation">
     <div class="navbar-brand"><a class="navbar-item has-text-weight-bold" href="/">photo-importer</a></div>
+    <div class="navbar-menu is-active"><div class="navbar-start">
+      <a class="navbar-item{{if ne .view "cleanup"}} is-active{{end}}" href="/">Archive</a>
+      <a class="navbar-item{{if eq .view "cleanup"}} is-active{{end}}" href="/cleanup">PhotoInbox cleanup</a>
+    </div></div>
   </nav>
   <section class="section pt-4">
     <div class="container">
+      {{if eq .view "cleanup"}}
+      {{if .last}}<div class="notification {{if .failed}}is-danger{{else}}is-success{{end}} is-light">{{.last}}</div>{{end}}
+      <h2 class="title is-5">PhotoInbox cleanup</h2>
+      {{if not .configured}}
+      <div class="notification is-warning is-light">
+        Set <code>nas.ssh</code> and <code>nas.photo_inbox</code> in the config file, then restart.
+      </div>
+      {{else if .list_err}}
+      <div class="notification is-danger is-light">{{.list_err}}</div>
+      {{else if .plan}}
+      <p class="block"><code>{{.inbox}}</code> holds {{len .plan.Folders}} junk-only folder(s) in the
+        {{len .plan.Top}} tree(s) below, with {{len .plan.JunkFiles}} junk file(s), {{.plan_size}}.
+        A junk-only folder has nothing beneath it but thumbnail caches
+        (<code>Thumbs.db</code>, <code>ZbThumbnail.info</code>, <code>*.ini</code>, <code>*.dxo</code>,
+        <code>*.ptn</code>, <code>@eaDir</code>).</p>
+      {{if .running}}
+      <div class="notification is-info is-light">An archive is running; cleanup is off until it ends.</div>
+      {{else}}
+      <form method="post" action="/cleanup" class="block">
+        <button class="button is-danger">Remove these {{len .plan.Folders}} folder(s)</button>
+        <span class="ml-3">Removal is permanent: it does not go through the NAS recycle bin.</span>
+      </form>
+      {{end}}
+      <div class="content"><ul>{{range .plan.Top}}<li><code>{{.}}</code></li>{{end}}</ul></div>
+      {{else}}
+      <p class="block"><code>{{.inbox}}</code> has no junk-only folders.</p>
+      {{end}}
+      {{else}}
       {{if .running}}
       <div class="notification is-info is-light">
         <form method="post" action="/cancel" class="is-pulled-right"><button class="button is-small">Cancel</button></form>
@@ -312,6 +416,7 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
         {{end}}
         </tbody>
       </table>
+      {{end}}
     </div>
   </section>
 </body>

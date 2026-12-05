@@ -159,6 +159,9 @@ A folder holding any other file is kept, junk and all. The PhotoInbox itself
 and its `#recycle` are never touched. Deletion on the NAS is permanent: it
 does not go through the recycle bin.
 
+The same cleanup is on the `serve` page under **PhotoInbox cleanup**: it lists
+the removable folders, and its button removes exactly what was listed.
+
 ## MTP mount acquisition
 
 On GNOME the phone is mounted by gvfs on plug-in and is used as is. On KDE,
