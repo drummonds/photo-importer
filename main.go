@@ -516,6 +516,9 @@ func runServe(args []string) int {
 	if cfg.NAS.PhotoLibrary != "" {
 		sc.Library = photoinbox.Inbox{Host: inbox.Host, Path: cfg.NAS.PhotoLibrary}.String()
 	}
+	if cfg.NAS.SSH != "" && cfg.NAS.PhotoInbox != "" {
+		sc.Inbox = &inbox
+	}
 	if cfg.NAS.SSH != "" {
 		measure := func(path string) func(context.Context) (int64, error) {
 			if path == "" {

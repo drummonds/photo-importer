@@ -312,3 +312,149 @@ func TestMalformedExcludePatternRefused(t *testing.T) {
 		t.Error("New accepted a malformed exclude pattern")
 	}
 }
+
+// withInbox gives the fixture a PhotoInbox holding the given files.
+func withInbox(t *testing.T, f *fixture, files ...string) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, rel := range files {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 1024), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := f.srv.cfg
+	cfg.Inbox = &photoinbox.Inbox{Path: root}
+	var err error
+	if f.srv, err = New(cfg); err != nil {
+		t.Fatal(err)
+	}
+	f.ts.Config.Handler = f.srv.Handler()
+	return root
+}
+
+func (f *fixture) get(t *testing.T, path string) string {
+	t.Helper()
+	resp, err := http.Get(f.ts.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d: %s", path, resp.StatusCode, b)
+	}
+	return string(b)
+}
+
+func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func TestMenuLinksArchiveAndCleanup(t *testing.T) {
+	f := newFixture(t, true)
+	mustContain(t, f.page(t), `href="/"`, `href="/cleanup"`, "PhotoInbox cleanup")
+}
+
+func TestCleanupPageListsJunkOnlyFoldersAndRemovesThem(t *testing.T) {
+	f := newFixture(t, true)
+	root := withInbox(t, f, "2004/France/Thumbs.db", "2004/France/sub/Picasa.ini", "2005/IMG_1.JPG", "2005/Thumbs.db")
+
+	page := f.get(t, "/cleanup")
+	mustContain(t, page, "<code>2004</code>", "3 junk-only folder(s)", "1 tree(s)", "2 junk file(s)", "2.0 KB", "permanent", `action="/cleanup"`)
+	if strings.Contains(page, "2005") {
+		t.Error("a folder holding a photo is listed for removal")
+	}
+	if !exists(filepath.Join(root, "2004")) {
+		t.Fatal("viewing the page removed something")
+	}
+
+	if got := f.post(t, "/cleanup", nil); got != http.StatusSeeOther {
+		t.Fatalf("POST /cleanup = %d, want 303", got)
+	}
+	f.srv.Wait()
+	if exists(filepath.Join(root, "2004")) || !exists(filepath.Join(root, "2005", "Thumbs.db")) {
+		t.Error("want 2004 removed and 2005 untouched")
+	}
+	page = f.get(t, "/cleanup")
+	mustContain(t, page, "Removed 3 folder(s)", "no junk-only folders")
+	if strings.Contains(page, `action="/cleanup"`) {
+		t.Error("remove button offered with nothing to remove")
+	}
+}
+
+func TestCleanupRemovesOnlyWhatWasListed(t *testing.T) {
+	f := newFixture(t, true)
+	root := withInbox(t, f, "a/Thumbs.db")
+	f.get(t, "/cleanup") // lists a
+	// b becomes junk-only after the page was shown: it was not listed.
+	if err := os.MkdirAll(filepath.Join(root, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.post(t, "/cleanup", nil)
+	if exists(filepath.Join(root, "a")) || !exists(filepath.Join(root, "b")) {
+		t.Error("want a removed and the unlisted b kept")
+	}
+	// The listing was used up: a second request removes nothing.
+	if got := f.post(t, "/cleanup", nil); got != http.StatusSeeOther || !exists(filepath.Join(root, "b")) {
+		t.Errorf("second POST = %d; b exists = %v", got, exists(filepath.Join(root, "b")))
+	}
+}
+
+func TestCleanupWithoutInboxSaysWhatToSet(t *testing.T) {
+	f := newFixture(t, false)
+	page := f.get(t, "/cleanup")
+	mustContain(t, page, "nas.ssh", "nas.photo_inbox")
+	if strings.Contains(page, `action="/cleanup"`) {
+		t.Error("remove button offered with no PhotoInbox configured")
+	}
+	if got := f.post(t, "/cleanup", nil); got != http.StatusConflict {
+		t.Errorf("POST /cleanup = %d, want 409", got)
+	}
+}
+
+func TestCleanupShowsListingError(t *testing.T) {
+	f := newFixture(t, true)
+	root := withInbox(t, f)
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	page := f.get(t, "/cleanup")
+	mustContain(t, page, "list "+root)
+	if strings.Contains(page, `action="/cleanup"`) {
+		t.Error("remove button offered when the PhotoInbox cannot be listed")
+	}
+}
+
+func TestCleanupRefusedDuringArchiveRun(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "gate")
+	t.Setenv("GATE", gate)
+	f := newFixture(t, true, "a.jpg")
+	root := withInbox(t, f, "junk/Thumbs.db")
+	f.get(t, "/cleanup")
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	if got := f.post(t, "/cleanup", nil); got != http.StatusConflict {
+		t.Errorf("POST /cleanup during a run = %d, want 409", got)
+	}
+	if !exists(filepath.Join(root, "junk")) {
+		t.Error("cleanup ran during an archive run")
+	}
+	_ = os.WriteFile(gate, nil, 0o644)
+	f.srv.Wait()
+}
+
+func TestCleanupFailureIsShownAndPhotoKept(t *testing.T) {
+	f := newFixture(t, true)
+	root := withInbox(t, f, "a/Thumbs.db")
+	f.get(t, "/cleanup") // lists a
+	// A photo lands in a before the removal is requested.
+	if err := os.WriteFile(filepath.Join(root, "a", "new.jpg"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.post(t, "/cleanup", nil)
+	if !exists(filepath.Join(root, "a", "new.jpg")) {
+		t.Fatal("cleanup removed a photo that arrived after the listing")
+	}
+	mustContain(t, f.get(t, "/cleanup"), "Cleanup failed", "not empty")
+}
