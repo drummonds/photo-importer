@@ -283,3 +283,19 @@ func TestNoSizeWhenFolderNotMeasurable(t *testing.T) {
 		t.Error("page reports a size state for folders that cannot be measured")
 	}
 }
+
+func TestResultCountsFilesAlreadyInTheLibrary(t *testing.T) {
+	f := newFixture(t, true, "a.jpg", "b.jpg") // both 1024 zero bytes
+	if err := os.WriteFile(filepath.Join(f.store.Path, "c.jpg"), []byte("beach"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The library already holds the zero-byte photo.
+	if err := os.WriteFile(filepath.Join(f.library, "old.jpg"), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.cfg.Archiver.IndexCommand = `sha1sum "$LIBRARY"/*`
+
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	f.srv.Wait()
+	mustContain(t, f.page(t), "archived 1 file(s)", "2 already in the library", `data-archived="3"`)
+}

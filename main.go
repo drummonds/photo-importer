@@ -526,7 +526,7 @@ func runServe(args []string) int {
 		sc.LibrarySize, sc.InboxSize = measure(cfg.NAS.PhotoLibrary), measure(cfg.NAS.PhotoInbox)
 	}
 	if cfg.NAS.SSH != "" && cfg.NAS.PhotoInbox != "" && cfg.NAS.ImportCommand != "" {
-		sc.Archiver = &archive.Archiver{Inbox: inbox, ImportCommand: cfg.NAS.ImportCommand, Record: rec}
+		sc.Archiver = &archive.Archiver{Inbox: inbox, ImportCommand: cfg.NAS.ImportCommand, IndexCommand: cfg.NAS.IndexCommand, Record: rec}
 	}
 	srv, err := serve.New(sc)
 	if err != nil {

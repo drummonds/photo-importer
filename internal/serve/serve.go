@@ -219,6 +219,9 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		})
 		msg := fmt.Sprintf("%s: archived %d file(s)", store.Name, res.Archived)
+		if res.Already > 0 {
+			msg += fmt.Sprintf("; %d already in the library", res.Already)
+		}
 		if n := len(res.Left); n > 0 {
 			msg += fmt.Sprintf("; %d left in staging (the import did not take them)", n)
 		}
@@ -266,8 +269,8 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
       <div class="notification is-info is-light">
         <form method="post" action="/cancel" class="is-pulled-right"><button class="button is-small">Cancel</button></form>
         <strong>Archiving {{.run_store}}</strong>:
-        {{.progress.Archived}} of {{.progress.Total}} file(s) archived{{if .progress.Left}}, {{.progress.Left}} left in staging{{end}}.
-        <progress class="progress is-info mt-2" value="{{.progress.Archived}}" max="{{.progress.Total}}"></progress>
+        {{.progress.Archived}} of {{.progress.Total}} file(s) archived{{if .progress.Already}}, {{.progress.Already}} already in the library{{end}}{{if .progress.Left}}, {{.progress.Left}} left in staging{{end}}.
+        <progress class="progress is-info mt-2" value="{{.progress.Done}}" max="{{.progress.Total}}"></progress>
       </div>
       {{else if .last}}
       <div class="notification {{if .failed}}is-danger{{else}}is-success{{end}} is-light">{{.last}}</div>

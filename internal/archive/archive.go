@@ -7,7 +7,10 @@ package archive
 import (
 	"bufio"
 	"context"
+	"crypto/sha1" //nolint:gosec // matching PhotoPrism's file hash, not security
+	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -178,6 +181,10 @@ type Archiver struct {
 	ImportCommand string // run in the PhotoInbox after each batch is staged
 	Record        *Record
 
+	// IndexCommand, when set, is run in the PhotoInbox once per run to list
+	// the library index; files already in it are recorded without being sent.
+	IndexCommand string
+
 	// A batch closes at whichever limit it reaches first. Zero means the
 	// default: 200 files, 2 GiB.
 	BatchFiles int
@@ -190,12 +197,17 @@ type Progress struct {
 	Total    int // files the run set out to archive
 	Archived int // taken by the import so far
 	Left     int // staged but still in staging after their import
+	Already  int // not sent: already in the library
 }
+
+// Done is how many of Total the run has dealt with.
+func (p Progress) Done() int { return p.Archived + p.Left + p.Already }
 
 // Result is what a run achieved.
 type Result struct {
 	Archived int      // files the import took
 	Left     []string // files still in staging after their import
+	Already  int      // files not sent because the library already held them
 }
 
 // Run archives everything pending in the store. It stops at the first
@@ -208,13 +220,33 @@ func (a *Archiver) Run(ctx context.Context, store Store, progress func(Progress)
 	}
 	report := func() {
 		if progress != nil {
-			progress(Progress{Total: len(st.Pending), Archived: res.Archived, Left: len(res.Left)})
+			progress(Progress{Total: len(st.Pending), Archived: res.Archived, Left: len(res.Left), Already: res.Already})
+		}
+	}
+	var index photoinbox.Index
+	if a.IndexCommand != "" {
+		if index, err = a.Inbox.Index(ctx, a.IndexCommand); err != nil {
+			return res, err
 		}
 	}
 	report()
 	for _, batch := range a.batches(st.Pending) {
 		if err := ctx.Err(); err != nil {
 			return res, fmt.Errorf("archive %s: %w", store.Name, err)
+		}
+		if index != nil {
+			var already []string
+			if batch, already, err = splitByIndex(store, batch, index); err != nil {
+				return res, err
+			}
+			if err := a.Record.Add(store, already); err != nil {
+				return res, fmt.Errorf("archive record: %w", err)
+			}
+			res.Already += len(already)
+			if len(batch) == 0 {
+				report()
+				continue
+			}
 		}
 		if err := a.Inbox.Stage(ctx, store.Path, store.Name, batch); err != nil {
 			return res, err
@@ -241,6 +273,36 @@ func (a *Archiver) Run(ctx context.Context, store Store, progress func(Progress)
 		report()
 	}
 	return res, nil
+}
+
+// splitByIndex hashes each of the store's files rels and separates those the
+// library index already holds.
+func splitByIndex(store Store, rels []string, index photoinbox.Index) (send, already []string, err error) {
+	for _, rel := range rels {
+		sum, err := sha1File(filepath.Join(store.Path, filepath.FromSlash(rel)))
+		if err != nil {
+			return nil, nil, fmt.Errorf("hash %s: %w", rel, err)
+		}
+		if index.Has(sum) {
+			already = append(already, rel)
+		} else {
+			send = append(send, rel)
+		}
+	}
+	return send, already, nil
+}
+
+func sha1File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close() //nolint:errcheck // read-only file
+	h := sha1.New() //nolint:gosec // matching PhotoPrism's file hash, not security
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (a *Archiver) batches(files []File) [][]string {

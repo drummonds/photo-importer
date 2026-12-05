@@ -208,3 +208,108 @@ func TestRecordKeepsStoresApart(t *testing.T) {
 		t.Error("a file archived from one store counted as archived in another")
 	}
 }
+
+// writeAs writes a store file whose content, and so SHA-1, is its own.
+func (f *fixture) writeAs(t *testing.T, rel, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.store.Path, rel), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The fake index hashes whatever the library holds, as PhotoPrism's would.
+const fakeIndex = `sha1sum "$LIBRARY"/*`
+
+// indexed is a fixture whose library already holds one photo, with content
+// "sunset", under PhotoPrism's own name for it.
+func indexed(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.arch.IndexCommand = fakeIndex
+	if err := os.WriteFile(filepath.Join(f.library, "20240101_000000_ABCD.jpg"), []byte("sunset"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestRunSkipsFilesAlreadyInTheLibrary(t *testing.T) {
+	f := indexed(t)
+	f.writeAs(t, "a.jpg", "sunset") // already in the library under another name
+	f.writeAs(t, "b.jpg", "beach")
+
+	var last Progress
+	res, err := f.arch.Run(context.Background(), f.store, func(p Progress) { last = p })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Already != 1 || res.Archived != 1 || last.Already != 1 {
+		t.Errorf("Already = %d, Archived = %d, last progress %+v; want 1, 1", res.Already, res.Archived, last)
+	}
+	// a.jpg was never sent: the library gained only b.jpg.
+	if got, want := f.inLibrary(t), []string{"20240101_000000_ABCD.jpg", "b.jpg"}; !slices.Equal(got, want) {
+		t.Errorf("library holds %q, want %q", got, want)
+	}
+	// Both are now archived.
+	st, _ := Scan(f.store, f.rec)
+	if st.Archived != 2 || len(st.Pending) != 0 {
+		t.Errorf("Archived = %d, Pending = %q; want 2 and none", st.Archived, rels(st.Pending))
+	}
+}
+
+func TestRunWithoutIndexCommandSendsEverything(t *testing.T) {
+	f := indexed(t)
+	f.arch.IndexCommand = ""
+	f.writeAs(t, "a.jpg", "sunset")
+
+	res, err := f.arch.Run(context.Background(), f.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Already != 0 || res.Archived != 1 {
+		t.Errorf("Already = %d, Archived = %d; want 0, 1", res.Already, res.Archived)
+	}
+}
+
+func TestRunStopsBeforeStagingWhenIndexUnavailable(t *testing.T) {
+	for name, cmd := range map[string]string{
+		"command fails":  `echo "database down" >&2; exit 1`,
+		"prints no hash": `echo "File Name;Checksum"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := indexed(t)
+			f.arch.IndexCommand = cmd
+			f.writeAs(t, "a.jpg", "sunset")
+			f.writeAs(t, "b.jpg", "beach")
+
+			if _, err := f.arch.Run(context.Background(), f.store, nil); err == nil {
+				t.Fatal("want an error")
+			}
+			if staged, _ := f.inbox.Staged(context.Background(), f.store.Name); len(staged) != 0 {
+				t.Errorf("staged %q despite no index", staged)
+			}
+			if f.rec.Len() != 0 {
+				t.Errorf("recorded %d file(s) despite no index", f.rec.Len())
+			}
+		})
+	}
+}
+
+func TestRunChecksABatchAtATime(t *testing.T) {
+	f := indexed(t)
+	f.arch.BatchFiles = 2
+	for _, n := range []string{"1.jpg", "2.jpg", "3.jpg", "4.jpg"} {
+		f.writeAs(t, n, "sunset") // all already in the library
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := f.arch.Run(ctx, f.store, func(p Progress) {
+		if p.Already == 2 {
+			cancel()
+		}
+	})
+	if err == nil {
+		t.Fatal("want an error from a cancelled run")
+	}
+	if f.rec.Len() != 2 {
+		t.Errorf("recorded %d, want the first batch's 2", f.rec.Len())
+	}
+}

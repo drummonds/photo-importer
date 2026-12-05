@@ -12,7 +12,7 @@ func TestLoadReadsNAS(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "photo-importer"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	yaml := "nas:\n  ssh: me@nas.example\n  ssh_port: 5522\n  photo_inbox: /volume1/PhotoInbox\n  photo_library: /volume1/PhotoLibrary\n  import_command: importer --go\n"
+	yaml := "nas:\n  ssh: me@nas.example\n  ssh_port: 5522\n  photo_inbox: /volume1/PhotoInbox\n  photo_library: /volume1/PhotoLibrary\n  import_command: importer --go\n  index_command: lister\n"
 	if err := os.WriteFile(filepath.Join(dir, "photo-importer", "config.yaml"), []byte(yaml), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +21,7 @@ func TestLoadReadsNAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := NAS{SSH: "me@nas.example", SSHPort: 5522, PhotoInbox: "/volume1/PhotoInbox",
-		PhotoLibrary: "/volume1/PhotoLibrary", ImportCommand: "importer --go"}
+		PhotoLibrary: "/volume1/PhotoLibrary", ImportCommand: "importer --go", IndexCommand: "lister"}
 	if cfg.NAS != want {
 		t.Errorf("NAS = %+v, want %+v", cfg.NAS, want)
 	}

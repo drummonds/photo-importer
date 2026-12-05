@@ -104,6 +104,10 @@ nas:
   # Run on the NAS, in photo_inbox, after each batch is staged in its
   # photo-importer/ folder. It must move the staged files into the library.
   import_command: "/usr/local/bin/docker exec photoprism photoprism mv /photoprism/import/photo-importer"
+  # Optional. Run on the NAS once per archive run; every 40-digit hex word it
+  # prints is taken as the SHA-1 of a file already in the library. Store files
+  # with those hashes are recorded as archived without being sent.
+  index_command: "/usr/local/bin/docker exec photoprism photoprism find -c -n 10000000"
 ```
 
 ## Archiving into the PhotoLibrary
@@ -116,11 +120,14 @@ size of the PhotoLibrary and of the PhotoInbox (file sizes summed, leaving out
 run. **Archive** on a
 store then, in batches of up to 200 files or 2 GiB:
 
-1. rsyncs the batch over ssh into `photo_inbox/photo-importer/<store>/`;
-2. runs `import_command` on the NAS — PhotoPrism moves the files into the
+1. when `index_command` is set, hashes the batch's files (SHA-1) and sets
+   aside those PhotoPrism has already indexed: they are recorded as archived
+   and never sent;
+2. rsyncs the rest over ssh into `photo_inbox/photo-importer/<store>/`;
+3. runs `import_command` on the NAS — PhotoPrism moves the files into the
    library as `yyyy/mm/yyyymmdd_hhmmss_HASH.ext`, skips duplicates and
    indexes them;
-3. records every file that has left staging in
+4. records every file that has left staging in
    `~/.local/state/photo-importer/archived.txt`.
 
 A file the import leaves in staging is not recorded and is offered again next

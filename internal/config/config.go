@@ -69,6 +69,11 @@ type NAS struct {
 	// staged in its photo-importer folder. It must move them into the
 	// PhotoLibrary.
 	ImportCommand string `yaml:"import_command"`
+
+	// IndexCommand, when set, is run on the NAS before archiving. Every
+	// 40-digit hex word it prints is taken as the SHA-1 of a file already in
+	// the PhotoLibrary, and store files with those hashes are not sent.
+	IndexCommand string `yaml:"index_command"`
 }
 
 func Default() Config {
