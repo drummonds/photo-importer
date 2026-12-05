@@ -458,3 +458,16 @@ func TestCleanupFailureIsShownAndPhotoKept(t *testing.T) {
 	}
 	mustContain(t, f.get(t, "/cleanup"), "Cleanup failed", "not empty")
 }
+
+func TestStorePanelAccountsForEveryFile(t *testing.T) {
+	f := newFixture(t, true, "a.jpg", "b.jpg", "IMG-20240219-WA0017.jpg", "notes.txt", ".nomedia")
+	f.srv.cfg.Stores[0].Exclude = []string{"*-WA[0-9]*"}
+	if err := f.srv.cfg.Record.Add(f.store, []string{"a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, f.page(t),
+		`data-files="5"`, `data-notmedia="2"`, `data-filtered="1"`, `data-media="2"`, `data-archived="1"`, `data-pending="1"`,
+		// each number says what it is
+		"Files in the store", "Not photos or videos", "Filtered by exclude patterns",
+		"Media for the PhotoLibrary", "Archived", "To archive")
+}
