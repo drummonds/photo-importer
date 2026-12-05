@@ -120,8 +120,10 @@ nas:
 
 `photo-importer serve` (or `task serve` from source) opens a page that shows
 where the PhotoLibrary is and, for each store, how many media files it holds,
-how many are archived and how many are still to archive. Media files matching
-a store's `exclude` patterns are counted as filtered and left out of the rest. It also shows the
+how many are archived and how many are still to archive. Each store's panel
+accounts for every file: files in the store, less those that are not photos or
+videos, less those filtered by the store's `exclude` patterns, leaves the media
+for the PhotoLibrary, which is split into archived and to archive. It also shows the
 size of the PhotoLibrary and of the PhotoInbox (file sizes summed, leaving out
 `@eaDir` and `#recycle`), measured in the background at start and after each
 run. **Archive** on a

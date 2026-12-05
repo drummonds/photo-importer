@@ -75,30 +75,28 @@ var mediaExt = map[string]bool{
 	".arw": true, ".mp4": true, ".mov": true, ".avi": true, ".3gp": true,
 }
 
-// Status is how much of a store has been archived.
+// Status accounts for every file in a store:
+//
+//	Files = NotMedia + Filtered + Media
+//	Media = Archived + len(Pending)
 type Status struct {
+	Files        int    // regular files beneath the store
+	NotMedia     int    // not a photo or video, or a dotfile, or beneath a dot folder
 	Filtered     int    // media files the store's exclude patterns match
-	Media        int    // the other media files in the store
-	Archived     int    // of those, how many the archive record holds
-	Pending      []File // the rest, sorted by path
+	Media        int    // the other media files: those that belong in the library
+	Archived     int    // of Media, how many the archive record holds
+	Pending      []File // the rest of Media, sorted by path
 	PendingBytes int64
 }
 
-// Scan walks the store and splits its media by the archive record. Dotfiles
-// and everything under a dot folder are ignored.
+// Scan walks the store and accounts for each file.
 func Scan(store Store, rec *Record) (Status, error) {
 	var st Status
 	err := filepath.WalkDir(store.Path, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if p != store.Path && strings.HasPrefix(d.Name(), ".") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() || !mediaExt[strings.ToLower(filepath.Ext(d.Name()))] {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(store.Path, p)
@@ -106,7 +104,13 @@ func Scan(store Store, rec *Record) (Status, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if store.filtered(rel) {
+		st.Files++
+		hidden := strings.HasPrefix(rel, ".") || strings.Contains(rel, "/.")
+		switch {
+		case hidden || !mediaExt[strings.ToLower(filepath.Ext(d.Name()))]:
+			st.NotMedia++
+			return nil
+		case store.filtered(rel):
 			st.Filtered++
 			return nil
 		}

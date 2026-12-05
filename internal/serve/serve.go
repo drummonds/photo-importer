@@ -161,7 +161,7 @@ func (s *Server) Wait() { s.bg.Wait() }
 type storeRow struct {
 	Name, Path, PendingSize, Err string
 	Media, Archived, Pending     int
-	Filtered                     int
+	Filtered, Files, NotMedia    int
 }
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +173,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 			row.Err = err.Error()
 		}
 		row.Media, row.Archived, row.Pending = status.Media, status.Archived, len(status.Pending)
-		row.Filtered = status.Filtered
+		row.Filtered, row.Files, row.NotMedia = status.Filtered, status.Files, status.NotMedia
 		row.PendingSize = dedupe.HumanSize(status.PendingBytes)
 		rows = append(rows, row)
 	}
@@ -398,24 +398,25 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
       {{end}}
 
       <h2 class="title is-5">Stores</h2>
-      <table class="table is-fullwidth is-striped">
-        <thead><tr><th>Store</th><th>Path</th><th class="has-text-right">Filtered</th><th class="has-text-right">Media</th><th class="has-text-right">Archived</th><th class="has-text-right">To archive</th><th></th></tr></thead>
-        <tbody>
-        {{range .stores}}
-        <tr data-store="{{.Name}}" data-media="{{.Media}}" data-archived="{{.Archived}}" data-pending="{{.Pending}}" data-filtered="{{.Filtered}}">
-          <td><strong>{{.Name}}</strong></td>
-          <td><code>{{.Path}}</code>{{if .Err}}<br><span class="has-text-danger">{{.Err}}</span>{{end}}</td>
-          <td class="has-text-right">{{.Filtered}}</td>
-          <td class="has-text-right">{{.Media}}</td>
-          <td class="has-text-right">{{.Archived}}</td>
-          <td class="has-text-right">{{.Pending}}{{if .Pending}} ({{.PendingSize}}){{end}}</td>
-          <td>{{if and $.configured (not $.running) .Pending}}
+      {{range .stores}}
+      <div class="box" data-store="{{.Name}}" data-files="{{.Files}}" data-notmedia="{{.NotMedia}}" data-filtered="{{.Filtered}}" data-media="{{.Media}}" data-archived="{{.Archived}}" data-pending="{{.Pending}}">
+        <div class="level mb-2">
+          <div class="level-left"><div><strong class="is-size-5">{{.Name}}</strong> <code>{{.Path}}</code>
+            {{if .Err}}<br><span class="has-text-danger">{{.Err}}</span>{{end}}</div></div>
+          <div class="level-right">{{if and $.configured (not $.running) .Pending}}
             <form method="post" action="/archive"><input type="hidden" name="store" value="{{.Name}}">
-              <button class="button is-small is-link">Archive</button></form>{{end}}</td>
-        </tr>
-        {{end}}
-        </tbody>
-      </table>
+              <button class="button is-link">Archive {{.Pending}} file(s)</button></form>{{end}}</div>
+        </div>
+        <table class="table is-narrow mb-0">
+          <tr><td></td><th>Files in the store</th><td class="has-text-right">{{.Files}}</td><td class="has-text-grey">every file beneath the folder</td></tr>
+          <tr><td>−</td><td>Not photos or videos</td><td class="has-text-right">{{.NotMedia}}</td><td class="has-text-grey">other file types, dotfiles and dot folders; never archived</td></tr>
+          <tr><td>−</td><td>Filtered by exclude patterns</td><td class="has-text-right">{{.Filtered}}</td><td class="has-text-grey">photos and videos the store's <code>exclude</code> list matches; never archived</td></tr>
+          <tr><td>=</td><th>Media for the PhotoLibrary</th><th class="has-text-right">{{.Media}}</th><td class="has-text-grey">what should end up in the library</td></tr>
+          <tr><td></td><td class="pl-5">Archived</td><td class="has-text-right">{{.Archived}}</td><td class="has-text-grey">a run saw PhotoPrism take the file, or found it already in the library</td></tr>
+          <tr><td></td><td class="pl-5">To archive</td><td class="has-text-right">{{.Pending}}</td><td class="has-text-grey">{{if .Pending}}{{.PendingSize}} not yet sent{{else}}nothing left to send{{end}}</td></tr>
+        </table>
+      </div>
+      {{end}}
       {{end}}
     </div>
   </section>

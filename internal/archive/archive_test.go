@@ -365,3 +365,25 @@ func TestMalformedExcludePatternIsReported(t *testing.T) {
 		t.Errorf("Validate rejected good patterns: %v", err)
 	}
 }
+
+func TestScanAccountsForEveryFile(t *testing.T) {
+	f := newFixture(t,
+		"Camera/a.jpg", "Camera/b.jpg", "Camera/c.mp4",
+		"IMG-20240219-WA0017.jpg",
+		"notes.txt", ".nomedia", "Camera/.hidden.jpg", "CozyMag/.cache/x.jpg", "CozyMag/.cache/deep/y.bin")
+	f.store.Exclude = []string{"*-WA[0-9]*"}
+	if err := f.rec.Add(f.store, []string{"Camera/a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Scan(f.store, f.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Files != 9 || st.NotMedia != 5 || st.Filtered != 1 || st.Media != 3 || st.Archived != 1 || len(st.Pending) != 2 {
+		t.Errorf("Files %d, NotMedia %d, Filtered %d, Media %d, Archived %d, Pending %d; want 9, 5, 1, 3, 1, 2",
+			st.Files, st.NotMedia, st.Filtered, st.Media, st.Archived, len(st.Pending))
+	}
+	if st.Files != st.NotMedia+st.Filtered+st.Media || st.Media != st.Archived+len(st.Pending) {
+		t.Error("the numbers do not add up")
+	}
+}
