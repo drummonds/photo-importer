@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+- `photo-importer photoinbox cleanup`: lists the folders in the NAS PhotoInbox that hold nothing but thumbnail caches (`Thumbs.db`, `ZbThumbnail.info`, `*.ini`, `*.dxo`, `*.ptn`, `@eaDir`); `--apply` deletes that junk and removes the folders after asking (`--yes` skips the prompt). The NAS is reached over ssh, set in the new `nas` config section.
+
+### Added
+
+- `photo-importer photoinbox cleanup`: lists the folders in the NAS PhotoInbox that hold nothing but thumbnail caches (`Thumbs.db`, `ZbThumbnail.info`, `*.ini`, `*.dxo`, `*.ptn`, `@eaDir`); `--apply` deletes that junk and removes the folders after asking (`--yes` skips the prompt). The NAS is reached over ssh, set in the new `nas` config section. (#18)
+
 ## [0.3.0] - 2026-10-23
 
  - `photo-importer edit`: a local web editor over the destination; tick photos and delete them. Deletions are queued and removed from the phone on the next `sync` after it reports the count and asks (`--yes` skips the prompt). `deletions list|path|clear` inspects the queue.
