@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"git.bytestone.uk/hum3/photo-importer/internal/editor"
 	"git.bytestone.uk/hum3/photo-importer/internal/importer"
 	"git.bytestone.uk/hum3/photo-importer/internal/manifest"
+	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
 	"git.bytestone.uk/hum3/photo-importer/internal/self"
 	"git.bytestone.uk/hum3/photo-importer/internal/timings"
 )
@@ -47,6 +49,8 @@ func main() {
 		os.Exit(runDeletions(args))
 	case "timings":
 		os.Exit(runTimings(args))
+	case "photoinbox":
+		os.Exit(runPhotoInbox(args))
 	case "self":
 		if err := self.Run(args, version); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -75,6 +79,7 @@ Usage:
   photo-importer deletions [list|path|clear]
   photo-importer dedupe [--apply] [--rm-empty] [--root=DIR] [--yes]
   photo-importer timings [show|path|clear]
+  photo-importer photoinbox cleanup [--apply] [--yes]
   photo-importer self update
   photo-importer version
 `, version)
@@ -414,4 +419,59 @@ func runDeletions(args []string) int {
 		fmt.Fprintf(os.Stderr, "unknown deletions subcommand: %s\n", sub)
 		return 2
 	}
+}
+
+// runPhotoInbox tidies the PhotoInbox on the NAS.
+func runPhotoInbox(args []string) int {
+	if len(args) == 0 || args[0] != "cleanup" {
+		fmt.Fprintln(os.Stderr, "usage: photo-importer photoinbox cleanup [--apply] [--yes]")
+		return 2
+	}
+	fs := flag.NewFlagSet("photoinbox cleanup", flag.ExitOnError)
+	apply := fs.Bool("apply", false, "delete the junk and remove the folders (default: dry run)")
+	yes := fs.Bool("yes", false, "with --apply, do not ask first")
+	_ = fs.Parse(args[1:])
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config:", err)
+		return 1
+	}
+	if cfg.NAS.SSH == "" || cfg.NAS.PhotoInbox == "" {
+		p, _ := config.Path()
+		fmt.Fprintf(os.Stderr, "photoinbox: set nas.ssh and nas.photo_inbox in %s\n", p)
+		return 1
+	}
+	inbox := photoinbox.Inbox{Run: photoinbox.SSH(cfg.NAS.SSH, cfg.NAS.SSHPort), Path: cfg.NAS.PhotoInbox}
+	where := cfg.NAS.SSH + ":" + cfg.NAS.PhotoInbox
+
+	ctx := context.Background()
+	plan, err := inbox.Plan(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "photoinbox:", err)
+		return 1
+	}
+	if len(plan.Folders) == 0 {
+		fmt.Printf("%s: no junk-only folders\n", where)
+		return 0
+	}
+	for _, d := range plan.Top {
+		fmt.Println("  ", d)
+	}
+	fmt.Printf("%s: %d junk-only folder(s) in the %d tree(s) above, holding %d junk file(s), %s\n",
+		where, len(plan.Folders), len(plan.Top), len(plan.JunkFiles), dedupe.HumanSize(plan.Bytes))
+	if !*apply {
+		fmt.Println("Dry run: nothing removed. Re-run with --apply to remove them.")
+		return 0
+	}
+	if !*yes && !promptYes(fmt.Sprintf("Remove these %d folder(s) and their junk from the NAS? [y/N] ", len(plan.Folders))) {
+		fmt.Println("Nothing removed.")
+		return 0
+	}
+	if err := inbox.Apply(ctx, plan); err != nil {
+		fmt.Fprintln(os.Stderr, "photoinbox:", err)
+		return 1
+	}
+	fmt.Printf("Removed %d folder(s).\n", len(plan.Folders))
+	return 0
 }

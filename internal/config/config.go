@@ -27,6 +27,21 @@ type Config struct {
 
 	// Shell commands run after a successful sync.
 	PostSync []string `yaml:"post_sync"`
+
+	// The NAS that holds the photo archive. Empty until configured.
+	NAS NAS `yaml:"nas"`
+}
+
+// NAS says how to reach the NAS and where its photo folders are.
+type NAS struct {
+	// SSH is the ssh destination, "user@host". Key login is assumed.
+	SSH string `yaml:"ssh"`
+
+	// SSHPort is the ssh port; 0 means ssh's default.
+	SSHPort int `yaml:"ssh_port"`
+
+	// PhotoInbox is the folder on the NAS that PhotoPrism imports from.
+	PhotoInbox string `yaml:"photo_inbox"`
 }
 
 func Default() Config {

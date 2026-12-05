@@ -51,6 +51,9 @@ photo-importer dedupe --root=DIR   # scan somewhere other than the destination
 photo-importer timings             # show the last 10 sync runs
 photo-importer timings path        # print the timings file path
 photo-importer timings clear       # forget recorded timings
+
+photo-importer photoinbox cleanup          # dry-run: list junk-only folders in the NAS PhotoInbox
+photo-importer photoinbox cleanup --apply  # delete their junk and remove them (asks; --yes skips)
 ```
 
 With no arguments, `photo-importer` runs `sync`.
@@ -79,7 +82,31 @@ rsync_args: []
 #   PHOTO_IMPORTER_FILES_TRANSFERRED
 post_sync:
   - 'echo "sync complete: $PHOTO_IMPORTER_FILES_TRANSFERRED files into $PHOTO_IMPORTER_DEST"'
+
+# The NAS holding the photo archive, reached over ssh with key login.
+# Needed only by the `photoinbox` commands.
+nas:
+  ssh: "user@nas"
+  ssh_port: 22
+  # The folder PhotoPrism imports from.
+  photo_inbox: "/volume1/PhotoInbox"
 ```
+
+## PhotoInbox cleanup
+
+PhotoPrism's import moves photos out of the PhotoInbox and leaves their
+folders behind, still holding thumbnail caches. `photoinbox cleanup` removes
+every folder with nothing beneath it but junk:
+
+| Junk | |
+|---|---|
+| `Thumbs.db`, `ZbThumbnail.info` | by name, any case |
+| `*.ini`, `*.dxo`, `*.ptn` | by extension, any case |
+| `@eaDir` | Synology's metadata folder |
+
+A folder holding any other file is kept, junk and all. The PhotoInbox itself
+and its `#recycle` are never touched. Deletion on the NAS is permanent: it
+does not go through the recycle bin.
 
 ## MTP mount acquisition
 
