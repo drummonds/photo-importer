@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
+- `photo-importer serve` (and `task serve`): a local page showing where the PhotoLibrary is and how much of each store is not yet archived, with an Archive button that stages a store's unarchived media in the NAS PhotoInbox in batches and runs the configured import command (PhotoPrism `mv`) after each. Archived files are recorded in `archived.txt`. New config: `stores`, `nas.photo_library`, `nas.import_command`.
+
+### Added
+
+- `photo-importer serve` (and `task serve`): a local page showing where the PhotoLibrary is and how much of each store is not yet archived, with an Archive button that stages a store's unarchived media in the NAS PhotoInbox in batches and runs the configured import command (PhotoPrism `mv`) after each. Archived files are recorded in `archived.txt`. New config: `stores`, `nas.photo_library`, `nas.import_command`. (#20)
+
 ## [0.4.0] - 2026-12-05
 
 - `photo-importer photoinbox cleanup`: lists the folders in the NAS PhotoInbox that hold nothing but thumbnail caches (`Thumbs.db`, `ZbThumbnail.info`, `*.ini`, `*.dxo`, `*.ptn`, `@eaDir`); `--apply` deletes that junk and removes the folders after asking (`--yes` skips the prompt). The NAS is reached over ssh, set in the new `nas` config section.
