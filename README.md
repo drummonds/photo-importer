@@ -110,7 +110,10 @@ nas:
 
 `photo-importer serve` (or `task serve` from source) opens a page that shows
 where the PhotoLibrary is and, for each store, how many media files it holds,
-how many are archived and how many are still to archive. **Archive** on a
+how many are archived and how many are still to archive. It also shows the
+size of the PhotoLibrary and of the PhotoInbox (file sizes summed, leaving out
+`@eaDir` and `#recycle`), measured in the background at start and after each
+run. **Archive** on a
 store then, in batches of up to 200 files or 2 GiB:
 
 1. rsyncs the batch over ssh into `photo_inbox/photo-importer/<store>/`;
