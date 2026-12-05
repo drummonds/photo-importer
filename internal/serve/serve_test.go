@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
 	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
@@ -211,5 +214,72 @@ func TestFaviconIsThePersonSVG(t *testing.T) {
 		if ct := resp.Header.Get("Content-Type"); resp.StatusCode != 200 || ct != "image/svg+xml" || !strings.Contains(string(b), "<title>Person</title>") {
 			t.Errorf("GET %s = %d %q, want the person SVG", p, resp.StatusCode, ct)
 		}
+	}
+}
+
+// sized is a fixture whose PhotoLibrary size is measured by a function the
+// test controls: each measurement waits for a value on the channel.
+func sized(t *testing.T) (*fixture, chan int64) {
+	t.Helper()
+	f := newFixture(t, true, "a.jpg")
+	library := make(chan int64)
+	cfg := f.srv.cfg
+	cfg.LibrarySize = func(context.Context) (int64, error) { return <-library, nil }
+	cfg.InboxSize = func(context.Context) (int64, error) { return 0, errors.New("ssh: no route") }
+	var err error
+	if f.srv, err = New(cfg); err != nil {
+		t.Fatal(err)
+	}
+	f.ts.Config.Handler = f.srv.Handler()
+	return f, library
+}
+
+func TestSizesAreMeasuredInTheBackground(t *testing.T) {
+	f, library := sized(t)
+
+	// Never measured: says so, and the page keeps refreshing.
+	mustContain(t, f.page(t), "measuring…", `http-equiv="refresh"`)
+
+	library <- 3 << 30
+	f.srv.Wait()
+	page := f.page(t)
+	mustContain(t, page, "3.0 GB", // the PhotoLibrary
+		"unknown", "ssh: no route") // the PhotoInbox could not be measured
+	if strings.Contains(page, `http-equiv="refresh"`) || strings.Contains(page, "measuring…") {
+		t.Error("page still measuring after sizes are known")
+	}
+}
+
+func TestSizesAreMeasuredAgainAfterARun(t *testing.T) {
+	f, library := sized(t)
+	library <- 3 << 30
+	f.srv.Wait()
+
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	// The run ends and a new measurement starts; until it reports, the page
+	// shows the previous size and refreshes.
+	library <- 4 << 30 // accepted only once the second measurement is under way
+	f.srv.Wait()
+	mustContain(t, f.page(t), "4.0 GB", "archived 1 file(s)")
+}
+
+func TestPreviousSizeShownWhileMeasuringAgain(t *testing.T) {
+	f, library := sized(t)
+	library <- 3 << 30
+	f.srv.Wait()
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	for strings.Contains(f.page(t), "Archiving phone") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	mustContain(t, f.page(t), "3.0 GB", `http-equiv="refresh"`)
+	library <- 4 << 30
+	f.srv.Wait()
+}
+
+func TestNoSizeWhenFolderNotMeasurable(t *testing.T) {
+	f := newFixture(t, true, "a.jpg") // no size functions configured
+	page := f.page(t)
+	if strings.Contains(page, "measuring…") || strings.Contains(page, "unknown") || strings.Contains(page, `http-equiv="refresh"`) {
+		t.Error("page reports a size state for folders that cannot be measured")
 	}
 }

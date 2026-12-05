@@ -29,6 +29,33 @@ type Config struct {
 	// Archiver is nil until the NAS is configured; the page then explains
 	// what to set and offers no archiving.
 	Archiver *archive.Archiver
+
+	// LibrarySize and InboxSize measure the PhotoLibrary and PhotoInbox.
+	// They are slow, so the server calls them in the background. Nil means
+	// the folder cannot be measured and the page shows no size for it.
+	LibrarySize, InboxSize func(context.Context) (int64, error)
+}
+
+// folderSize is what the page knows of a folder's size.
+type folderSize struct {
+	Bytes     int64
+	Known     bool   // Bytes holds a measurement
+	Err       string // why the latest measurement failed
+	Measuring bool
+	Shown     bool // the folder can be measured at all
+}
+
+// Text is the size as the page shows it.
+func (f folderSize) Text() string {
+	switch {
+	case f.Known:
+		return dedupe.HumanSize(f.Bytes)
+	case f.Measuring:
+		return "measuring…"
+	case f.Err != "":
+		return "unknown"
+	}
+	return ""
 }
 
 // Server serves the page.
@@ -36,10 +63,14 @@ type Server struct {
 	cfg  Config
 	ctrl *lofigui.Controller
 
+	bg        sync.WaitGroup // archive runs and size measurements under way
+	measuring sync.Mutex     // one round of measurements at a time
+
 	mu     sync.Mutex
-	run    *run   // the run in progress, or nil
-	last   string // outcome of the most recent finished run
-	failed bool   // whether that outcome was a failure
+	sizes  [2]folderSize // PhotoLibrary, PhotoInbox
+	run    *run          // the run in progress, or nil
+	last   string        // outcome of the most recent finished run
+	failed bool          // whether that outcome was a failure
 }
 
 // run is one archive in progress.
@@ -47,7 +78,6 @@ type run struct {
 	store    string
 	progress archive.Progress
 	cancel   context.CancelFunc
-	done     chan struct{}
 }
 
 // New checks the stores and returns a server for them.
@@ -66,7 +96,38 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, ctrl: ctrl}, nil
+	s := &Server{cfg: cfg, ctrl: ctrl}
+	s.measure()
+	return s, nil
+}
+
+// measure starts measuring the PhotoLibrary and PhotoInbox in the
+// background. A size already known stays on show until the new one arrives.
+func (s *Server) measure() {
+	fns := [2]func(context.Context) (int64, error){s.cfg.LibrarySize, s.cfg.InboxSize}
+	s.mu.Lock()
+	for i, fn := range fns {
+		s.sizes[i].Shown = fn != nil
+		s.sizes[i].Measuring = fn != nil
+	}
+	s.mu.Unlock()
+	s.bg.Go(func() {
+		s.measuring.Lock()
+		defer s.measuring.Unlock()
+		for i, fn := range fns {
+			if fn == nil {
+				continue
+			}
+			n, err := fn(context.Background())
+			s.mu.Lock()
+			if err != nil {
+				s.sizes[i] = folderSize{Shown: true, Err: err.Error()}
+			} else {
+				s.sizes[i] = folderSize{Shown: true, Bytes: n, Known: true}
+			}
+			s.mu.Unlock()
+		}
+	})
 }
 
 // Handler routes the page.
@@ -80,15 +141,8 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// Wait blocks until no run is in progress.
-func (s *Server) Wait() {
-	s.mu.Lock()
-	r := s.run
-	s.mu.Unlock()
-	if r != nil {
-		<-r.done
-	}
-}
+// Wait blocks until no archive run or size measurement is under way.
+func (s *Server) Wait() { s.bg.Wait() }
 
 type storeRow struct {
 	Name, Path, PendingSize, Err string
@@ -117,6 +171,8 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	ctx["running"] = s.run != nil
+	ctx["library_size"], ctx["inbox_size"] = s.sizes[0], s.sizes[1]
+	ctx["refresh"] = s.run != nil || s.sizes[0].Measuring || s.sizes[1].Measuring
 	if s.run != nil {
 		ctx["run_store"], ctx["progress"] = s.run.store, s.run.progress
 	}
@@ -145,7 +201,7 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	job := &run{store: store.Name, cancel: cancel, done: make(chan struct{})}
+	job := &run{store: store.Name, cancel: cancel}
 	s.mu.Lock()
 	if s.run != nil {
 		s.mu.Unlock()
@@ -156,7 +212,7 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 	s.run, s.last, s.failed = job, "", false
 	s.mu.Unlock()
 
-	go func() {
+	s.bg.Go(func() {
 		res, err := s.cfg.Archiver.Run(ctx, *store, func(p archive.Progress) {
 			s.mu.Lock()
 			job.progress = p
@@ -176,8 +232,8 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.run, s.last, s.failed = nil, msg, err != nil
 		s.mu.Unlock()
-		close(job.done)
-	}()
+		s.measure()
+	})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -190,12 +246,12 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-const pageTemplate = `<!DOCTYPE html>
+const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{{.Text}}{{if .Err}}<br><span class="has-text-danger">{{.Err}}</span>{{end}}{{end}}</td>{{end}}<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  {{if .running}}<meta http-equiv="refresh" content="3">{{end}}
+  {{if .refresh}}<meta http-equiv="refresh" content="3">{{end}}
   <title>photo-importer</title>
   <link rel="stylesheet" href="/assets/bulma.min.css">
   ` + favicon.Link + `
@@ -219,8 +275,8 @@ const pageTemplate = `<!DOCTYPE html>
 
       <h2 class="title is-5">Archive</h2>
       <table class="table is-narrow">
-        <tr><th>PhotoLibrary</th><td><code>{{.library}}</code></td><td>the originals PhotoPrism indexes</td></tr>
-        <tr><th>PhotoInbox</th><td>{{if .configured}}<code>{{.inbox}}</code>{{else}}not configured{{end}}</td><td>where files are staged for PhotoPrism to import</td></tr>
+        <tr><th>PhotoLibrary</th><td><code>{{.library}}</code></td>{{template "size" .library_size}}<td>the originals PhotoPrism indexes</td></tr>
+        <tr><th>PhotoInbox</th><td>{{if .configured}}<code>{{.inbox}}</code>{{else}}not configured{{end}}</td>{{template "size" .inbox_size}}<td>where files are staged for PhotoPrism to import</td></tr>
       </table>
       {{if not .configured}}
       <div class="notification is-warning is-light">

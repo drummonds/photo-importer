@@ -516,6 +516,15 @@ func runServe(args []string) int {
 	if cfg.NAS.PhotoLibrary != "" {
 		sc.Library = photoinbox.Inbox{Host: inbox.Host, Path: cfg.NAS.PhotoLibrary}.String()
 	}
+	if cfg.NAS.SSH != "" {
+		measure := func(path string) func(context.Context) (int64, error) {
+			if path == "" {
+				return nil
+			}
+			return func(ctx context.Context) (int64, error) { return inbox.Host.Size(ctx, path) }
+		}
+		sc.LibrarySize, sc.InboxSize = measure(cfg.NAS.PhotoLibrary), measure(cfg.NAS.PhotoInbox)
+	}
 	if cfg.NAS.SSH != "" && cfg.NAS.PhotoInbox != "" && cfg.NAS.ImportCommand != "" {
 		sc.Archiver = &archive.Archiver{Inbox: inbox, ImportCommand: cfg.NAS.ImportCommand, Record: rec}
 	}
