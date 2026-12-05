@@ -40,6 +40,10 @@ type Config struct {
 type Store struct {
 	Name string `yaml:"name"`
 	Path string `yaml:"path"`
+
+	// Exclude patterns keep files out of the archive: "*-WA[0-9]*" matches
+	// file names, "Screenshots/" everything beneath folders of that name.
+	Exclude []string `yaml:"exclude"`
 }
 
 // PhotoStores returns the configured stores, or the sync destination as the

@@ -91,6 +91,12 @@ post_sync:
 stores:
   - name: phone
     path: "/home/hum3/Samsung/Internal storage/DCIM"
+    # Optional. Files matching any pattern are never archived. A pattern
+    # without a slash matches file names in any folder; one ending in a slash
+    # matches everything beneath folders of that name. Globs: * ? [0-9].
+    exclude:
+      - "*-WA[0-9]*"      # WhatsApp downloads
+      - "Screenshots/"
 
 # The NAS holding the photo archive, reached over ssh with key login.
 # Needed by `serve` and the `photoinbox` commands.
@@ -114,7 +120,8 @@ nas:
 
 `photo-importer serve` (or `task serve` from source) opens a page that shows
 where the PhotoLibrary is and, for each store, how many media files it holds,
-how many are archived and how many are still to archive. It also shows the
+how many are archived and how many are still to archive. Media files matching
+a store's `exclude` patterns are counted as filtered and left out of the rest. It also shows the
 size of the PhotoLibrary and of the PhotoInbox (file sizes summed, leaving out
 `@eaDir` and `#recycle`), measured in the background at start and after each
 run. **Archive** on a

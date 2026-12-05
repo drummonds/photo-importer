@@ -33,7 +33,7 @@ func TestLoadReadsNAS(t *testing.T) {
 func TestStoresDefaultToTheSyncDestination(t *testing.T) {
 	cfg := Config{Destination: "/photos/DCIM"}
 	got := cfg.PhotoStores()
-	if len(got) != 1 || got[0] != (Store{Name: "phone", Path: "/photos/DCIM"}) {
+	if len(got) != 1 || got[0].Name != "phone" || got[0].Path != "/photos/DCIM" {
 		t.Errorf("PhotoStores = %+v, want the destination as store phone", got)
 	}
 
@@ -41,5 +41,25 @@ func TestStoresDefaultToTheSyncDestination(t *testing.T) {
 	got = cfg.PhotoStores()
 	if len(got) != 1 || got[0].Name != "camera" {
 		t.Errorf("PhotoStores = %+v, want only the configured store", got)
+	}
+}
+
+func TestStoreExcludePatternsLoad(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "photo-importer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "stores:\n  - name: phone\n    path: /photos\n    exclude: ['*-WA[0-9]*', 'Screenshots/']\n"
+	if err := os.WriteFile(filepath.Join(dir, "photo-importer", "config.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.PhotoStores()
+	if len(got) != 1 || len(got[0].Exclude) != 2 || got[0].Exclude[0] != "*-WA[0-9]*" || got[0].Exclude[1] != "Screenshots/" {
+		t.Errorf("PhotoStores = %+v", got)
 	}
 }

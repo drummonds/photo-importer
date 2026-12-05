@@ -299,3 +299,16 @@ func TestResultCountsFilesAlreadyInTheLibrary(t *testing.T) {
 	f.srv.Wait()
 	mustContain(t, f.page(t), "archived 1 file(s)", "2 already in the library", `data-archived="3"`)
 }
+
+func TestPageShowsFilteredCount(t *testing.T) {
+	f := newFixture(t, true, "a.jpg", "IMG-20240219-WA0017.jpg", "Screenshots/s.jpg")
+	f.srv.cfg.Stores[0].Exclude = []string{"*-WA[0-9]*", "Screenshots/"}
+	mustContain(t, f.page(t), `data-media="1"`, `data-filtered="2"`, `data-pending="1"`)
+}
+
+func TestMalformedExcludePatternRefused(t *testing.T) {
+	_, err := New(Config{Stores: []archive.Store{{Name: "phone", Path: "/x", Exclude: []string{"["}}}})
+	if err == nil {
+		t.Error("New accepted a malformed exclude pattern")
+	}
+}

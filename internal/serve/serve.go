@@ -87,6 +87,9 @@ func New(cfg Config) (*Server, error) {
 		if s.Name == "" || !filepath.IsLocal(s.Name) || strings.ContainsAny(s.Name, `/\`) {
 			return nil, fmt.Errorf("store name %q: want a plain name without slashes", s.Name)
 		}
+		if err := s.Validate(); err != nil {
+			return nil, err
+		}
 		if seen[s.Name] {
 			return nil, fmt.Errorf("store name %q is used twice", s.Name)
 		}
@@ -147,6 +150,7 @@ func (s *Server) Wait() { s.bg.Wait() }
 type storeRow struct {
 	Name, Path, PendingSize, Err string
 	Media, Archived, Pending     int
+	Filtered                     int
 }
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +162,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 			row.Err = err.Error()
 		}
 		row.Media, row.Archived, row.Pending = status.Media, status.Archived, len(status.Pending)
+		row.Filtered = status.Filtered
 		row.PendingSize = dedupe.HumanSize(status.PendingBytes)
 		rows = append(rows, row)
 	}
@@ -290,12 +295,13 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
 
       <h2 class="title is-5">Stores</h2>
       <table class="table is-fullwidth is-striped">
-        <thead><tr><th>Store</th><th>Path</th><th class="has-text-right">Media</th><th class="has-text-right">Archived</th><th class="has-text-right">To archive</th><th></th></tr></thead>
+        <thead><tr><th>Store</th><th>Path</th><th class="has-text-right">Filtered</th><th class="has-text-right">Media</th><th class="has-text-right">Archived</th><th class="has-text-right">To archive</th><th></th></tr></thead>
         <tbody>
         {{range .stores}}
-        <tr data-store="{{.Name}}" data-media="{{.Media}}" data-archived="{{.Archived}}" data-pending="{{.Pending}}">
+        <tr data-store="{{.Name}}" data-media="{{.Media}}" data-archived="{{.Archived}}" data-pending="{{.Pending}}" data-filtered="{{.Filtered}}">
           <td><strong>{{.Name}}</strong></td>
           <td><code>{{.Path}}</code>{{if .Err}}<br><span class="has-text-danger">{{.Err}}</span>{{end}}</td>
+          <td class="has-text-right">{{.Filtered}}</td>
           <td class="has-text-right">{{.Media}}</td>
           <td class="has-text-right">{{.Archived}}</td>
           <td class="has-text-right">{{.Pending}}{{if .Pending}} ({{.PendingSize}}){{end}}</td>
