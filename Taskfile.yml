@@ -50,6 +50,11 @@ tasks:
     cmds:
       - go run . edit --open {{.CLI_ARGS}}
 
+  serve:
+    desc: Run the archive page from source and open it in the browser
+    cmds:
+      - go run . serve --open {{.CLI_ARGS}}
+
   deps:tidy:
     desc: Tidy modules
     cmds:
