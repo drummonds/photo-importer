@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
 	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
@@ -211,5 +214,101 @@ func TestFaviconIsThePersonSVG(t *testing.T) {
 		if ct := resp.Header.Get("Content-Type"); resp.StatusCode != 200 || ct != "image/svg+xml" || !strings.Contains(string(b), "<title>Person</title>") {
 			t.Errorf("GET %s = %d %q, want the person SVG", p, resp.StatusCode, ct)
 		}
+	}
+}
+
+// sized is a fixture whose PhotoLibrary size is measured by a function the
+// test controls: each measurement waits for a value on the channel.
+func sized(t *testing.T) (*fixture, chan int64) {
+	t.Helper()
+	f := newFixture(t, true, "a.jpg")
+	library := make(chan int64)
+	cfg := f.srv.cfg
+	cfg.LibrarySize = func(context.Context) (int64, error) { return <-library, nil }
+	cfg.InboxSize = func(context.Context) (int64, error) { return 0, errors.New("ssh: no route") }
+	var err error
+	if f.srv, err = New(cfg); err != nil {
+		t.Fatal(err)
+	}
+	f.ts.Config.Handler = f.srv.Handler()
+	return f, library
+}
+
+func TestSizesAreMeasuredInTheBackground(t *testing.T) {
+	f, library := sized(t)
+
+	// Never measured: says so, and the page keeps refreshing.
+	mustContain(t, f.page(t), "measuring…", `http-equiv="refresh"`)
+
+	library <- 3 << 30
+	f.srv.Wait()
+	page := f.page(t)
+	mustContain(t, page, "3.0 GB", // the PhotoLibrary
+		"unknown", "ssh: no route") // the PhotoInbox could not be measured
+	if strings.Contains(page, `http-equiv="refresh"`) || strings.Contains(page, "measuring…") {
+		t.Error("page still measuring after sizes are known")
+	}
+}
+
+func TestSizesAreMeasuredAgainAfterARun(t *testing.T) {
+	f, library := sized(t)
+	library <- 3 << 30
+	f.srv.Wait()
+
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	// The run ends and a new measurement starts; until it reports, the page
+	// shows the previous size and refreshes.
+	library <- 4 << 30 // accepted only once the second measurement is under way
+	f.srv.Wait()
+	mustContain(t, f.page(t), "4.0 GB", "archived 1 file(s)")
+}
+
+func TestPreviousSizeShownWhileMeasuringAgain(t *testing.T) {
+	f, library := sized(t)
+	library <- 3 << 30
+	f.srv.Wait()
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	for strings.Contains(f.page(t), "Archiving phone") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	mustContain(t, f.page(t), "3.0 GB", `http-equiv="refresh"`)
+	library <- 4 << 30
+	f.srv.Wait()
+}
+
+func TestNoSizeWhenFolderNotMeasurable(t *testing.T) {
+	f := newFixture(t, true, "a.jpg") // no size functions configured
+	page := f.page(t)
+	if strings.Contains(page, "measuring…") || strings.Contains(page, "unknown") || strings.Contains(page, `http-equiv="refresh"`) {
+		t.Error("page reports a size state for folders that cannot be measured")
+	}
+}
+
+func TestResultCountsFilesAlreadyInTheLibrary(t *testing.T) {
+	f := newFixture(t, true, "a.jpg", "b.jpg") // both 1024 zero bytes
+	if err := os.WriteFile(filepath.Join(f.store.Path, "c.jpg"), []byte("beach"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The library already holds the zero-byte photo.
+	if err := os.WriteFile(filepath.Join(f.library, "old.jpg"), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.cfg.Archiver.IndexCommand = `sha1sum "$LIBRARY"/*`
+
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	f.srv.Wait()
+	mustContain(t, f.page(t), "archived 1 file(s)", "2 already in the library", `data-archived="3"`)
+}
+
+func TestPageShowsFilteredCount(t *testing.T) {
+	f := newFixture(t, true, "a.jpg", "IMG-20240219-WA0017.jpg", "Screenshots/s.jpg")
+	f.srv.cfg.Stores[0].Exclude = []string{"*-WA[0-9]*", "Screenshots/"}
+	mustContain(t, f.page(t), `data-media="1"`, `data-filtered="2"`, `data-pending="1"`)
+}
+
+func TestMalformedExcludePatternRefused(t *testing.T) {
+	_, err := New(Config{Stores: []archive.Store{{Name: "phone", Path: "/x", Exclude: []string{"["}}}})
+	if err == nil {
+		t.Error("New accepted a malformed exclude pattern")
 	}
 }

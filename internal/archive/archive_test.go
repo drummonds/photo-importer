@@ -208,3 +208,160 @@ func TestRecordKeepsStoresApart(t *testing.T) {
 		t.Error("a file archived from one store counted as archived in another")
 	}
 }
+
+// writeAs writes a store file whose content, and so SHA-1, is its own.
+func (f *fixture) writeAs(t *testing.T, rel, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.store.Path, rel), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The fake index hashes whatever the library holds, as PhotoPrism's would.
+const fakeIndex = `sha1sum "$LIBRARY"/*`
+
+// indexed is a fixture whose library already holds one photo, with content
+// "sunset", under PhotoPrism's own name for it.
+func indexed(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.arch.IndexCommand = fakeIndex
+	if err := os.WriteFile(filepath.Join(f.library, "20240101_000000_ABCD.jpg"), []byte("sunset"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestRunSkipsFilesAlreadyInTheLibrary(t *testing.T) {
+	f := indexed(t)
+	f.writeAs(t, "a.jpg", "sunset") // already in the library under another name
+	f.writeAs(t, "b.jpg", "beach")
+
+	var last Progress
+	res, err := f.arch.Run(context.Background(), f.store, func(p Progress) { last = p })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Already != 1 || res.Archived != 1 || last.Already != 1 {
+		t.Errorf("Already = %d, Archived = %d, last progress %+v; want 1, 1", res.Already, res.Archived, last)
+	}
+	// a.jpg was never sent: the library gained only b.jpg.
+	if got, want := f.inLibrary(t), []string{"20240101_000000_ABCD.jpg", "b.jpg"}; !slices.Equal(got, want) {
+		t.Errorf("library holds %q, want %q", got, want)
+	}
+	// Both are now archived.
+	st, _ := Scan(f.store, f.rec)
+	if st.Archived != 2 || len(st.Pending) != 0 {
+		t.Errorf("Archived = %d, Pending = %q; want 2 and none", st.Archived, rels(st.Pending))
+	}
+}
+
+func TestRunWithoutIndexCommandSendsEverything(t *testing.T) {
+	f := indexed(t)
+	f.arch.IndexCommand = ""
+	f.writeAs(t, "a.jpg", "sunset")
+
+	res, err := f.arch.Run(context.Background(), f.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Already != 0 || res.Archived != 1 {
+		t.Errorf("Already = %d, Archived = %d; want 0, 1", res.Already, res.Archived)
+	}
+}
+
+func TestRunStopsBeforeStagingWhenIndexUnavailable(t *testing.T) {
+	for name, cmd := range map[string]string{
+		"command fails":  `echo "database down" >&2; exit 1`,
+		"prints no hash": `echo "File Name;Checksum"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := indexed(t)
+			f.arch.IndexCommand = cmd
+			f.writeAs(t, "a.jpg", "sunset")
+			f.writeAs(t, "b.jpg", "beach")
+
+			if _, err := f.arch.Run(context.Background(), f.store, nil); err == nil {
+				t.Fatal("want an error")
+			}
+			if staged, _ := f.inbox.Staged(context.Background(), f.store.Name); len(staged) != 0 {
+				t.Errorf("staged %q despite no index", staged)
+			}
+			if f.rec.Len() != 0 {
+				t.Errorf("recorded %d file(s) despite no index", f.rec.Len())
+			}
+		})
+	}
+}
+
+func TestRunChecksABatchAtATime(t *testing.T) {
+	f := indexed(t)
+	f.arch.BatchFiles = 2
+	for _, n := range []string{"1.jpg", "2.jpg", "3.jpg", "4.jpg"} {
+		f.writeAs(t, n, "sunset") // all already in the library
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := f.arch.Run(ctx, f.store, func(p Progress) {
+		if p.Already == 2 {
+			cancel()
+		}
+	})
+	if err == nil {
+		t.Fatal("want an error from a cancelled run")
+	}
+	if f.rec.Len() != 2 {
+		t.Errorf("recorded %d, want the first batch's 2", f.rec.Len())
+	}
+}
+
+func TestScanFiltersByExcludePatterns(t *testing.T) {
+	f := newFixture(t,
+		"Camera/20260101_120000.jpg",
+		"Africa/IMG-20240219-WA0017.jpg", // WhatsApp name, any folder
+		"VID-20240219-WA0001.mp4",
+		"Screenshots/Screenshot_1.jpg", // folder, at any depth
+		"Old/Screenshots/deep/x.jpg",
+		"Camera/Screenshots.jpg",  // a file, not a folder, of that name
+		"Screenshots2/y.jpg",      // a different folder name
+		"Africa/notes-WA0001.txt", // not media: never counted
+	)
+	f.store.Exclude = []string{"*-WA[0-9]*", "Screenshots/"}
+	// One filtered file was archived by an earlier run: it is still only filtered.
+	if err := f.rec.Add(f.store, []string{"Africa/IMG-20240219-WA0017.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Scan(f.store, f.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Filtered != 4 || st.Media != 3 || st.Archived != 0 {
+		t.Errorf("Filtered = %d, Media = %d, Archived = %d; want 4, 3, 0", st.Filtered, st.Media, st.Archived)
+	}
+	want := []string{"Camera/20260101_120000.jpg", "Camera/Screenshots.jpg", "Screenshots2/y.jpg"}
+	if got := rels(st.Pending); !slices.Equal(got, want) {
+		t.Errorf("Pending = %q, want %q", got, want)
+	}
+}
+
+func TestRunNeverStagesFilteredFiles(t *testing.T) {
+	f := newFixture(t, "a.jpg", "IMG-20240219-WA0017.jpg", "Screenshots/s.jpg")
+	f.store.Exclude = []string{"*-WA[0-9]*", "Screenshots/"}
+	res, err := f.arch.Run(context.Background(), f.store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.inLibrary(t); res.Archived != 1 || !slices.Equal(got, []string{"a.jpg"}) {
+		t.Errorf("Archived = %d, library holds %q; want only a.jpg", res.Archived, got)
+	}
+}
+
+func TestMalformedExcludePatternIsReported(t *testing.T) {
+	err := Store{Name: "phone", Exclude: []string{"*.jpg", "["}}.Validate()
+	if err == nil || !strings.Contains(err.Error(), `"["`) {
+		t.Errorf("Validate = %v, want an error naming the pattern", err)
+	}
+	if err := (Store{Name: "phone", Exclude: []string{"*-WA[0-9]*", "Screenshots/"}}).Validate(); err != nil {
+		t.Errorf("Validate rejected good patterns: %v", err)
+	}
+}

@@ -91,6 +91,12 @@ post_sync:
 stores:
   - name: phone
     path: "/home/hum3/Samsung/Internal storage/DCIM"
+    # Optional. Files matching any pattern are never archived. A pattern
+    # without a slash matches file names in any folder; one ending in a slash
+    # matches everything beneath folders of that name. Globs: * ? [0-9].
+    exclude:
+      - "*-WA[0-9]*"      # WhatsApp downloads
+      - "Screenshots/"
 
 # The NAS holding the photo archive, reached over ssh with key login.
 # Needed by `serve` and the `photoinbox` commands.
@@ -104,20 +110,31 @@ nas:
   # Run on the NAS, in photo_inbox, after each batch is staged in its
   # photo-importer/ folder. It must move the staged files into the library.
   import_command: "/usr/local/bin/docker exec photoprism photoprism mv /photoprism/import/photo-importer"
+  # Optional. Run on the NAS once per archive run; every 40-digit hex word it
+  # prints is taken as the SHA-1 of a file already in the library. Store files
+  # with those hashes are recorded as archived without being sent.
+  index_command: "/usr/local/bin/docker exec photoprism photoprism find -c -n 10000000"
 ```
 
 ## Archiving into the PhotoLibrary
 
 `photo-importer serve` (or `task serve` from source) opens a page that shows
 where the PhotoLibrary is and, for each store, how many media files it holds,
-how many are archived and how many are still to archive. **Archive** on a
+how many are archived and how many are still to archive. Media files matching
+a store's `exclude` patterns are counted as filtered and left out of the rest. It also shows the
+size of the PhotoLibrary and of the PhotoInbox (file sizes summed, leaving out
+`@eaDir` and `#recycle`), measured in the background at start and after each
+run. **Archive** on a
 store then, in batches of up to 200 files or 2 GiB:
 
-1. rsyncs the batch over ssh into `photo_inbox/photo-importer/<store>/`;
-2. runs `import_command` on the NAS — PhotoPrism moves the files into the
+1. when `index_command` is set, hashes the batch's files (SHA-1) and sets
+   aside those PhotoPrism has already indexed: they are recorded as archived
+   and never sent;
+2. rsyncs the rest over ssh into `photo_inbox/photo-importer/<store>/`;
+3. runs `import_command` on the NAS — PhotoPrism moves the files into the
    library as `yyyy/mm/yyyymmdd_hhmmss_HASH.ext`, skips duplicates and
    indexes them;
-3. records every file that has left staging in
+4. records every file that has left staging in
    `~/.local/state/photo-importer/archived.txt`.
 
 A file the import leaves in staging is not recorded and is offered again next

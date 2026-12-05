@@ -40,6 +40,10 @@ type Config struct {
 type Store struct {
 	Name string `yaml:"name"`
 	Path string `yaml:"path"`
+
+	// Exclude patterns keep files out of the archive: "*-WA[0-9]*" matches
+	// file names, "Screenshots/" everything beneath folders of that name.
+	Exclude []string `yaml:"exclude"`
 }
 
 // PhotoStores returns the configured stores, or the sync destination as the
@@ -69,6 +73,11 @@ type NAS struct {
 	// staged in its photo-importer folder. It must move them into the
 	// PhotoLibrary.
 	ImportCommand string `yaml:"import_command"`
+
+	// IndexCommand, when set, is run on the NAS before archiving. Every
+	// 40-digit hex word it prints is taken as the SHA-1 of a file already in
+	// the PhotoLibrary, and store files with those hashes are not sent.
+	IndexCommand string `yaml:"index_command"`
 }
 
 func Default() Config {

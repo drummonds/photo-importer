@@ -7,9 +7,13 @@ package archive
 import (
 	"bufio"
 	"context"
+	"crypto/sha1" //nolint:gosec // matching PhotoPrism's file hash, not security
+	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -23,6 +27,40 @@ import (
 type Store struct {
 	Name string
 	Path string
+
+	// Exclude patterns keep files out of the archive. A pattern without a
+	// slash is matched against file names; one ending in a slash against the
+	// names of the folders a file is beneath.
+	Exclude []string
+}
+
+// Validate reports a malformed exclude pattern.
+func (s Store) Validate() error {
+	for _, p := range s.Exclude {
+		if _, err := path.Match(strings.TrimSuffix(p, "/"), ""); err != nil || p == "" || p == "/" {
+			return fmt.Errorf("store %s: malformed exclude pattern %q", s.Name, p)
+		}
+	}
+	return nil
+}
+
+// filtered reports whether the store's exclude patterns match the file rel
+// (slash-separated, below the store).
+func (s Store) filtered(rel string) bool {
+	parts := strings.Split(rel, "/")
+	name, folders := parts[len(parts)-1], parts[:len(parts)-1]
+	for _, p := range s.Exclude {
+		if folder, ok := strings.CutSuffix(p, "/"); ok {
+			for _, f := range folders {
+				if m, _ := path.Match(folder, f); m {
+					return true
+				}
+			}
+		} else if m, _ := path.Match(p, name); m {
+			return true
+		}
+	}
+	return false
 }
 
 // File is a media file in a store.
@@ -39,7 +77,8 @@ var mediaExt = map[string]bool{
 
 // Status is how much of a store has been archived.
 type Status struct {
-	Media        int    // media files in the store
+	Filtered     int    // media files the store's exclude patterns match
+	Media        int    // the other media files in the store
 	Archived     int    // of those, how many the archive record holds
 	Pending      []File // the rest, sorted by path
 	PendingBytes int64
@@ -67,6 +106,10 @@ func Scan(store Store, rec *Record) (Status, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		if store.filtered(rel) {
+			st.Filtered++
+			return nil
+		}
 		st.Media++
 		if rec.Has(store, rel) {
 			st.Archived++
@@ -178,6 +221,10 @@ type Archiver struct {
 	ImportCommand string // run in the PhotoInbox after each batch is staged
 	Record        *Record
 
+	// IndexCommand, when set, is run in the PhotoInbox once per run to list
+	// the library index; files already in it are recorded without being sent.
+	IndexCommand string
+
 	// A batch closes at whichever limit it reaches first. Zero means the
 	// default: 200 files, 2 GiB.
 	BatchFiles int
@@ -190,12 +237,17 @@ type Progress struct {
 	Total    int // files the run set out to archive
 	Archived int // taken by the import so far
 	Left     int // staged but still in staging after their import
+	Already  int // not sent: already in the library
 }
+
+// Done is how many of Total the run has dealt with.
+func (p Progress) Done() int { return p.Archived + p.Left + p.Already }
 
 // Result is what a run achieved.
 type Result struct {
 	Archived int      // files the import took
 	Left     []string // files still in staging after their import
+	Already  int      // files not sent because the library already held them
 }
 
 // Run archives everything pending in the store. It stops at the first
@@ -208,13 +260,33 @@ func (a *Archiver) Run(ctx context.Context, store Store, progress func(Progress)
 	}
 	report := func() {
 		if progress != nil {
-			progress(Progress{Total: len(st.Pending), Archived: res.Archived, Left: len(res.Left)})
+			progress(Progress{Total: len(st.Pending), Archived: res.Archived, Left: len(res.Left), Already: res.Already})
+		}
+	}
+	var index photoinbox.Index
+	if a.IndexCommand != "" {
+		if index, err = a.Inbox.Index(ctx, a.IndexCommand); err != nil {
+			return res, err
 		}
 	}
 	report()
 	for _, batch := range a.batches(st.Pending) {
 		if err := ctx.Err(); err != nil {
 			return res, fmt.Errorf("archive %s: %w", store.Name, err)
+		}
+		if index != nil {
+			var already []string
+			if batch, already, err = splitByIndex(store, batch, index); err != nil {
+				return res, err
+			}
+			if err := a.Record.Add(store, already); err != nil {
+				return res, fmt.Errorf("archive record: %w", err)
+			}
+			res.Already += len(already)
+			if len(batch) == 0 {
+				report()
+				continue
+			}
 		}
 		if err := a.Inbox.Stage(ctx, store.Path, store.Name, batch); err != nil {
 			return res, err
@@ -241,6 +313,36 @@ func (a *Archiver) Run(ctx context.Context, store Store, progress func(Progress)
 		report()
 	}
 	return res, nil
+}
+
+// splitByIndex hashes each of the store's files rels and separates those the
+// library index already holds.
+func splitByIndex(store Store, rels []string, index photoinbox.Index) (send, already []string, err error) {
+	for _, rel := range rels {
+		sum, err := sha1File(filepath.Join(store.Path, filepath.FromSlash(rel)))
+		if err != nil {
+			return nil, nil, fmt.Errorf("hash %s: %w", rel, err)
+		}
+		if index.Has(sum) {
+			already = append(already, rel)
+		} else {
+			send = append(send, rel)
+		}
+	}
+	return send, already, nil
+}
+
+func sha1File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close() //nolint:errcheck // read-only file
+	h := sha1.New() //nolint:gosec // matching PhotoPrism's file hash, not security
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (a *Archiver) batches(files []File) [][]string {

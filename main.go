@@ -510,14 +510,23 @@ func runServe(args []string) int {
 	}
 	sc := serve.Config{Record: rec, Library: "not configured (nas.photo_library)"}
 	for _, s := range cfg.PhotoStores() {
-		sc.Stores = append(sc.Stores, archive.Store{Name: s.Name, Path: s.Path})
+		sc.Stores = append(sc.Stores, archive.Store{Name: s.Name, Path: s.Path, Exclude: s.Exclude})
 	}
 	inbox := nasInbox(cfg)
 	if cfg.NAS.PhotoLibrary != "" {
 		sc.Library = photoinbox.Inbox{Host: inbox.Host, Path: cfg.NAS.PhotoLibrary}.String()
 	}
+	if cfg.NAS.SSH != "" {
+		measure := func(path string) func(context.Context) (int64, error) {
+			if path == "" {
+				return nil
+			}
+			return func(ctx context.Context) (int64, error) { return inbox.Host.Size(ctx, path) }
+		}
+		sc.LibrarySize, sc.InboxSize = measure(cfg.NAS.PhotoLibrary), measure(cfg.NAS.PhotoInbox)
+	}
 	if cfg.NAS.SSH != "" && cfg.NAS.PhotoInbox != "" && cfg.NAS.ImportCommand != "" {
-		sc.Archiver = &archive.Archiver{Inbox: inbox, ImportCommand: cfg.NAS.ImportCommand, Record: rec}
+		sc.Archiver = &archive.Archiver{Inbox: inbox, ImportCommand: cfg.NAS.ImportCommand, IndexCommand: cfg.NAS.IndexCommand, Record: rec}
 	}
 	srv, err := serve.New(sc)
 	if err != nil {
