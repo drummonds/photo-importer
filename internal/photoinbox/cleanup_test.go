@@ -83,7 +83,7 @@ func TestCleanupApply(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			root := tree(t, c.have...)
-			inbox := Inbox{Run: Local, Path: root}
+			inbox := Inbox{Path: root}
 			plan, err := inbox.Plan(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -103,7 +103,7 @@ func TestPlanReportsWithoutChanging(t *testing.T) {
 	root := tree(t, have...)
 	before := remaining(t, root)
 
-	plan, err := Inbox{Run: Local, Path: root}.Plan(context.Background())
+	plan, err := Inbox{Path: root}.Plan(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestPlanReportsWithoutChanging(t *testing.T) {
 }
 
 func TestPlanFailsWhenInboxMissing(t *testing.T) {
-	_, err := Inbox{Run: Local, Path: filepath.Join(t.TempDir(), "nope")}.Plan(context.Background())
+	_, err := Inbox{Path: filepath.Join(t.TempDir(), "nope")}.Plan(context.Background())
 	if err == nil {
 		t.Fatal("want an error for a missing PhotoInbox")
 	}

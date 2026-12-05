@@ -1,0 +1,199 @@
+package serve
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"git.bytestone.uk/hum3/photo-importer/internal/archive"
+	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
+)
+
+type fixture struct {
+	srv     *Server
+	ts      *httptest.Server
+	store   archive.Store
+	library string
+}
+
+// The fake import moves staged jpgs flat into $LIBRARY, after waiting for
+// $GATE to exist when one is set, so a test can hold a run open.
+const fakeImport = `while test -n "$GATE" && test ! -e "$GATE"; do sleep 0.02; done; ` +
+	`find photo-importer -type f -name '*.jpg' -exec mv {} "$LIBRARY"/ \;`
+
+func newFixture(t *testing.T, configured bool, files ...string) *fixture {
+	t.Helper()
+	f := &fixture{store: archive.Store{Name: "phone", Path: t.TempDir()}, library: t.TempDir()}
+	t.Setenv("LIBRARY", f.library)
+	for _, rel := range files {
+		p := filepath.Join(f.store.Path, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 1024), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec, err := archive.LoadRecord(filepath.Join(t.TempDir(), "archived.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Stores: []archive.Store{f.store}, Record: rec, Library: "nas:/volume1/PhotoLibrary"}
+	if configured {
+		cfg.Archiver = &archive.Archiver{Inbox: photoinbox.Inbox{Path: t.TempDir()}, ImportCommand: fakeImport, Record: rec}
+	}
+	f.srv, err = New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ts = httptest.NewServer(f.srv.Handler())
+	t.Cleanup(f.ts.Close)
+	return f
+}
+
+func (f *fixture) page(t *testing.T) string {
+	t.Helper()
+	resp, err := http.Get(f.ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / = %d: %s", resp.StatusCode, b)
+	}
+	return string(b)
+}
+
+func (f *fixture) post(t *testing.T, path string, form url.Values) int {
+	t.Helper()
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := c.PostForm(f.ts.URL+path, form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func mustContain(t *testing.T, page string, wants ...string) {
+	t.Helper()
+	for _, w := range wants {
+		if !strings.Contains(page, w) {
+			t.Errorf("page lacks %q", w)
+		}
+	}
+}
+
+func TestPageShowsLocationsAndStoreCounts(t *testing.T) {
+	f := newFixture(t, true, "Camera/a.jpg", "Camera/b.jpg", "Camera/c.jpg", "notes.txt")
+	if err := f.srv.cfg.Record.Add(f.store, []string{"Camera/a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	page := f.page(t)
+	mustContain(t, page,
+		"nas:/volume1/PhotoLibrary",       // where the PhotoLibrary is
+		f.srv.cfg.Archiver.Inbox.String(), // where the PhotoInbox is
+		"phone", f.store.Path,             // the store
+		`data-media="3"`, `data-archived="1"`, `data-pending="2"`, "2.0 KB",
+		`action="/archive"`, // idle with files to archive: a button
+	)
+	if strings.Contains(page, `http-equiv="refresh"`) {
+		t.Error("idle page must not refresh itself")
+	}
+}
+
+func TestPageWithoutNASSaysWhatToSetAndOffersNoArchive(t *testing.T) {
+	f := newFixture(t, false, "a.jpg")
+	page := f.page(t)
+	mustContain(t, page, "nas.ssh", "nas.photo_inbox", "nas.import_command", `data-pending="1"`)
+	if strings.Contains(page, `action="/archive"`) {
+		t.Error("archive button offered with no NAS configured")
+	}
+	if got := f.post(t, "/archive", url.Values{"store": {"phone"}}); got != http.StatusConflict {
+		t.Errorf("POST /archive = %d, want 409", got)
+	}
+}
+
+func TestNothingToArchiveOffersNoButton(t *testing.T) {
+	f := newFixture(t, true, "notes.txt")
+	if strings.Contains(f.page(t), `action="/archive"`) {
+		t.Error("archive button offered for a store with nothing pending")
+	}
+}
+
+func TestArchiveRunsShowsProgressThenResult(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "gate")
+	t.Setenv("GATE", gate)
+	f := newFixture(t, true, "a.jpg", "b.jpg")
+
+	if got := f.post(t, "/archive", url.Values{"store": {"phone"}}); got != http.StatusSeeOther {
+		t.Fatalf("POST /archive = %d, want 303", got)
+	}
+	// Held open at the import: the page reports the run and refreshes.
+	page := f.page(t)
+	mustContain(t, page, `http-equiv="refresh"`, "Archiving phone", "0 of 2", `action="/cancel"`)
+	if strings.Contains(page, `action="/archive"`) {
+		t.Error("archive button offered during a run")
+	}
+	// Only one run at a time.
+	if got := f.post(t, "/archive", url.Values{"store": {"phone"}}); got != http.StatusConflict {
+		t.Errorf("second POST /archive = %d, want 409", got)
+	}
+
+	if err := os.WriteFile(gate, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.Wait()
+	page = f.page(t)
+	mustContain(t, page, "archived 2 file(s)", `data-archived="2"`, `data-pending="0"`)
+	if strings.Contains(page, `http-equiv="refresh"`) {
+		t.Error("finished page must not refresh itself")
+	}
+	if es, _ := os.ReadDir(f.library); len(es) != 2 {
+		t.Errorf("library holds %d files, want 2", len(es))
+	}
+}
+
+func TestFailedRunShowsError(t *testing.T) {
+	f := newFixture(t, true, "a.jpg")
+	f.srv.cfg.Archiver.ImportCommand = `echo "index locked" >&2; exit 1`
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	f.srv.Wait()
+	mustContain(t, f.page(t), "index locked", `data-pending="1"`)
+}
+
+func TestCancelStopsTheRun(t *testing.T) {
+	t.Setenv("GATE", filepath.Join(t.TempDir(), "never"))
+	f := newFixture(t, true, "a.jpg")
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	if got := f.post(t, "/cancel", nil); got != http.StatusSeeOther {
+		t.Fatalf("POST /cancel = %d, want 303", got)
+	}
+	f.srv.Wait()
+	mustContain(t, f.page(t), "cancelled", `data-pending="1"`)
+}
+
+func TestUnknownStoreRefused(t *testing.T) {
+	f := newFixture(t, true, "a.jpg")
+	if got := f.post(t, "/archive", url.Values{"store": {"nope"}}); got != http.StatusNotFound {
+		t.Errorf("POST /archive = %d, want 404", got)
+	}
+}
+
+func TestStoreNamesMustBeUsable(t *testing.T) {
+	for _, stores := range [][]archive.Store{
+		{{Name: "a/b", Path: "/x"}},
+		{{Name: "", Path: "/x"}},
+		{{Name: "a", Path: "/x"}, {Name: "a", Path: "/y"}},
+	} {
+		if _, err := New(Config{Stores: stores}); err == nil {
+			t.Errorf("New accepted stores %+v", stores)
+		}
+	}
+}

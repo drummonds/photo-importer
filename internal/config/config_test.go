@@ -12,7 +12,7 @@ func TestLoadReadsNAS(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "photo-importer"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	yaml := "nas:\n  ssh: me@nas.example\n  ssh_port: 5522\n  photo_inbox: /volume1/PhotoInbox\n"
+	yaml := "nas:\n  ssh: me@nas.example\n  ssh_port: 5522\n  photo_inbox: /volume1/PhotoInbox\n  photo_library: /volume1/PhotoLibrary\n  import_command: importer --go\n"
 	if err := os.WriteFile(filepath.Join(dir, "photo-importer", "config.yaml"), []byte(yaml), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -20,11 +20,26 @@ func TestLoadReadsNAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := NAS{SSH: "me@nas.example", SSHPort: 5522, PhotoInbox: "/volume1/PhotoInbox"}
+	want := NAS{SSH: "me@nas.example", SSHPort: 5522, PhotoInbox: "/volume1/PhotoInbox",
+		PhotoLibrary: "/volume1/PhotoLibrary", ImportCommand: "importer --go"}
 	if cfg.NAS != want {
 		t.Errorf("NAS = %+v, want %+v", cfg.NAS, want)
 	}
 	if cfg.SubPath == "" {
 		t.Error("defaults lost when the file sets only nas")
+	}
+}
+
+func TestStoresDefaultToTheSyncDestination(t *testing.T) {
+	cfg := Config{Destination: "/photos/DCIM"}
+	got := cfg.PhotoStores()
+	if len(got) != 1 || got[0] != (Store{Name: "phone", Path: "/photos/DCIM"}) {
+		t.Errorf("PhotoStores = %+v, want the destination as store phone", got)
+	}
+
+	cfg.Stores = []Store{{Name: "camera", Path: "/cards"}}
+	got = cfg.PhotoStores()
+	if len(got) != 1 || got[0].Name != "camera" {
+		t.Errorf("PhotoStores = %+v, want only the configured store", got)
 	}
 }

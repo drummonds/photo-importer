@@ -28,8 +28,27 @@ type Config struct {
 	// Shell commands run after a successful sync.
 	PostSync []string `yaml:"post_sync"`
 
+	// Stores are the local folders of photos that can be archived. When
+	// none are listed, the sync destination is the only store.
+	Stores []Store `yaml:"stores"`
+
 	// The NAS that holds the photo archive. Empty until configured.
 	NAS NAS `yaml:"nas"`
+}
+
+// Store is a named local folder of photos.
+type Store struct {
+	Name string `yaml:"name"`
+	Path string `yaml:"path"`
+}
+
+// PhotoStores returns the configured stores, or the sync destination as the
+// store "phone" when none are configured.
+func (c Config) PhotoStores() []Store {
+	if len(c.Stores) > 0 {
+		return c.Stores
+	}
+	return []Store{{Name: "phone", Path: c.Destination}}
 }
 
 // NAS says how to reach the NAS and where its photo folders are.
@@ -42,6 +61,14 @@ type NAS struct {
 
 	// PhotoInbox is the folder on the NAS that PhotoPrism imports from.
 	PhotoInbox string `yaml:"photo_inbox"`
+
+	// PhotoLibrary is the folder on the NAS holding the originals.
+	PhotoLibrary string `yaml:"photo_library"`
+
+	// ImportCommand is run on the NAS, in the PhotoInbox, after photos are
+	// staged in its photo-importer folder. It must move them into the
+	// PhotoLibrary.
+	ImportCommand string `yaml:"import_command"`
 }
 
 func Default() Config {

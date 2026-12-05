@@ -15,27 +15,29 @@ import (
 	"strings"
 )
 
-// Runner runs a shell script where the PhotoInbox lives, feeding it stdin,
-// and returns its standard output.
-type Runner func(ctx context.Context, script string, stdin []byte) ([]byte, error)
-
-// Local runs scripts on this machine.
-func Local(ctx context.Context, script string, stdin []byte) ([]byte, error) {
-	return run(exec.CommandContext(ctx, "sh", "-c", script), stdin)
+// Host is the machine the PhotoInbox is on: an ssh destination, or this
+// machine when SSH is empty.
+type Host struct {
+	SSH  string // "user@host"; key login is assumed
+	Port int    // 0 means ssh's default
 }
 
-// SSH runs scripts on host ("user@host") over ssh, without ever prompting.
-func SSH(host string, port int) Runner {
-	return func(ctx context.Context, script string, stdin []byte) ([]byte, error) {
-		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}
-		if port != 0 {
-			args = append(args, "-p", strconv.Itoa(port))
-		}
-		return run(exec.CommandContext(ctx, "ssh", append(args, host, script)...), stdin)
+// sshArgs are the ssh options used for every connection: never prompt.
+func (h Host) sshArgs() []string {
+	args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}
+	if h.Port != 0 {
+		args = append(args, "-p", strconv.Itoa(h.Port))
 	}
+	return args
 }
 
-func run(cmd *exec.Cmd, stdin []byte) ([]byte, error) {
+// Run runs a shell script on the host, feeding it stdin, and returns its
+// standard output.
+func (h Host) Run(ctx context.Context, script string, stdin []byte) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	if h.SSH != "" {
+		cmd = exec.CommandContext(ctx, "ssh", append(h.sshArgs(), h.SSH, script)...)
+	}
 	var stderr bytes.Buffer
 	cmd.Stdin = bytes.NewReader(stdin)
 	cmd.Stderr = &stderr
@@ -46,10 +48,18 @@ func run(cmd *exec.Cmd, stdin []byte) ([]byte, error) {
 	return out, nil
 }
 
-// Inbox is a PhotoInbox at Path, reached through Run.
+// Inbox is a PhotoInbox at Path on Host.
 type Inbox struct {
-	Run  Runner
+	Host Host
 	Path string
+}
+
+// String names the inbox the way ssh and rsync would.
+func (in Inbox) String() string {
+	if in.Host.SSH == "" {
+		return in.Path
+	}
+	return in.Host.SSH + ":" + in.Path
 }
 
 // Plan is what a cleanup would remove. Paths are relative to the PhotoInbox.
@@ -95,7 +105,7 @@ const listScript = `find . -mindepth 1 \( -path './` + recycle + `' -prune \) -o
 // Plan lists the PhotoInbox and works out which folders are junk-only. It
 // changes nothing.
 func (in Inbox) Plan(ctx context.Context) (Plan, error) {
-	out, err := in.Run(ctx, in.cd()+listScript, nil)
+	out, err := in.Host.Run(ctx, in.cd()+listScript, nil)
 	if err != nil {
 		return Plan{}, fmt.Errorf("list %s: %w", in.Path, err)
 	}
@@ -190,7 +200,7 @@ func (in Inbox) Apply(ctx context.Context, plan Plan) error {
 			}
 			stdin.WriteString("./" + p + "\x00")
 		}
-		if _, err := in.Run(ctx, in.cd()+"xargs -0 "+s.cmd, stdin.Bytes()); err != nil {
+		if _, err := in.Host.Run(ctx, in.cd()+"xargs -0 "+s.cmd, stdin.Bytes()); err != nil {
 			return fmt.Errorf("%s in %s: %w", strings.TrimSuffix(s.cmd, " --"), in.Path, err)
 		}
 	}
@@ -200,5 +210,5 @@ func (in Inbox) Apply(ctx context.Context, plan Plan) error {
 // cd is the script prefix that enters the PhotoInbox, so every path that
 // follows is relative to it.
 func (in Inbox) cd() string {
-	return "cd -- '" + strings.ReplaceAll(in.Path, "'", `'\''`) + "' && "
+	return "cd -- " + quote(in.Path) + " && "
 }

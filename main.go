@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"git.bytestone.uk/hum3/photo-importer/internal/archive"
 	"git.bytestone.uk/hum3/photo-importer/internal/config"
 	"git.bytestone.uk/hum3/photo-importer/internal/dedupe"
 	"git.bytestone.uk/hum3/photo-importer/internal/deletions"
@@ -22,6 +23,7 @@ import (
 	"git.bytestone.uk/hum3/photo-importer/internal/manifest"
 	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
 	"git.bytestone.uk/hum3/photo-importer/internal/self"
+	"git.bytestone.uk/hum3/photo-importer/internal/serve"
 	"git.bytestone.uk/hum3/photo-importer/internal/timings"
 )
 
@@ -49,6 +51,8 @@ func main() {
 		os.Exit(runDeletions(args))
 	case "timings":
 		os.Exit(runTimings(args))
+	case "serve":
+		os.Exit(runServe(args))
 	case "photoinbox":
 		os.Exit(runPhotoInbox(args))
 	case "self":
@@ -79,6 +83,7 @@ Usage:
   photo-importer deletions [list|path|clear]
   photo-importer dedupe [--apply] [--rm-empty] [--root=DIR] [--yes]
   photo-importer timings [show|path|clear]
+  photo-importer serve [--addr=127.0.0.1:1341] [--open]
   photo-importer photoinbox cleanup [--apply] [--yes]
   photo-importer self update
   photo-importer version
@@ -442,8 +447,8 @@ func runPhotoInbox(args []string) int {
 		fmt.Fprintf(os.Stderr, "photoinbox: set nas.ssh and nas.photo_inbox in %s\n", p)
 		return 1
 	}
-	inbox := photoinbox.Inbox{Run: photoinbox.SSH(cfg.NAS.SSH, cfg.NAS.SSHPort), Path: cfg.NAS.PhotoInbox}
-	where := cfg.NAS.SSH + ":" + cfg.NAS.PhotoInbox
+	inbox := nasInbox(cfg)
+	where := inbox.String()
 
 	ctx := context.Background()
 	plan, err := inbox.Plan(ctx)
@@ -473,5 +478,62 @@ func runPhotoInbox(args []string) int {
 		return 1
 	}
 	fmt.Printf("Removed %d folder(s).\n", len(plan.Folders))
+	return 0
+}
+
+func nasInbox(cfg config.Config) photoinbox.Inbox {
+	return photoinbox.Inbox{Host: photoinbox.Host{SSH: cfg.NAS.SSH, Port: cfg.NAS.SSHPort}, Path: cfg.NAS.PhotoInbox}
+}
+
+// runServe serves the archive page: stores, what is not yet archived, and
+// archiving into the PhotoLibrary.
+func runServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:1341", "listen address")
+	open := fs.Bool("open", false, "open the page in the default browser (xdg-open)")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config:", err)
+		return 1
+	}
+	mp, err := manifest.Path()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	rec, err := archive.LoadRecord(filepath.Join(filepath.Dir(mp), "archived.txt"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "archive record:", err)
+		return 1
+	}
+	sc := serve.Config{Record: rec, Library: "not configured (nas.photo_library)"}
+	for _, s := range cfg.PhotoStores() {
+		sc.Stores = append(sc.Stores, archive.Store{Name: s.Name, Path: s.Path})
+	}
+	inbox := nasInbox(cfg)
+	if cfg.NAS.PhotoLibrary != "" {
+		sc.Library = photoinbox.Inbox{Host: inbox.Host, Path: cfg.NAS.PhotoLibrary}.String()
+	}
+	if cfg.NAS.SSH != "" && cfg.NAS.PhotoInbox != "" && cfg.NAS.ImportCommand != "" {
+		sc.Archiver = &archive.Archiver{Inbox: inbox, ImportCommand: cfg.NAS.ImportCommand, Record: rec}
+	}
+	srv, err := serve.New(sc)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "serve:", err)
+		return 1
+	}
+	url := "http://" + *addr + "/"
+	fmt.Printf("open %s (Ctrl-C to stop)\n", url)
+	if *open {
+		if err := exec.Command("xdg-open", url).Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "warn: xdg-open:", err)
+		}
+	}
+	if err := http.ListenAndServe(*addr, srv.Handler()); err != nil { //nolint:gosec // local tool, no timeouts needed
+		fmt.Fprintln(os.Stderr, "serve:", err)
+		return 1
+	}
 	return 0
 }

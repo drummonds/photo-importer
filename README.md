@@ -52,6 +52,9 @@ photo-importer timings             # show the last 10 sync runs
 photo-importer timings path        # print the timings file path
 photo-importer timings clear       # forget recorded timings
 
+photo-importer serve               # archive page at http://127.0.0.1:1341/
+photo-importer serve --open        # ... and open it in the browser
+
 photo-importer photoinbox cleanup          # dry-run: list junk-only folders in the NAS PhotoInbox
 photo-importer photoinbox cleanup --apply  # delete their junk and remove them (asks; --yes skips)
 ```
@@ -83,14 +86,45 @@ rsync_args: []
 post_sync:
   - 'echo "sync complete: $PHOTO_IMPORTER_FILES_TRANSFERRED files into $PHOTO_IMPORTER_DEST"'
 
+# Local folders of photos that `serve` can archive. When omitted, the
+# destination above is the only store, named "phone".
+stores:
+  - name: phone
+    path: "/home/hum3/Samsung/Internal storage/DCIM"
+
 # The NAS holding the photo archive, reached over ssh with key login.
-# Needed only by the `photoinbox` commands.
+# Needed by `serve` and the `photoinbox` commands.
 nas:
   ssh: "user@nas"
   ssh_port: 22
   # The folder PhotoPrism imports from.
   photo_inbox: "/volume1/PhotoInbox"
+  # The originals PhotoPrism indexes. Shown by `serve`; never written directly.
+  photo_library: "/volume1/PhotoLibrary"
+  # Run on the NAS, in photo_inbox, after each batch is staged in its
+  # photo-importer/ folder. It must move the staged files into the library.
+  import_command: "/usr/local/bin/docker exec photoprism photoprism mv /photoprism/import/photo-importer"
 ```
+
+## Archiving into the PhotoLibrary
+
+`photo-importer serve` (or `task serve` from source) opens a page that shows
+where the PhotoLibrary is and, for each store, how many media files it holds,
+how many are archived and how many are still to archive. **Archive** on a
+store then, in batches of up to 200 files or 2 GiB:
+
+1. rsyncs the batch over ssh into `photo_inbox/photo-importer/<store>/`;
+2. runs `import_command` on the NAS — PhotoPrism moves the files into the
+   library as `yyyy/mm/yyyymmdd_hhmmss_HASH.ext`, skips duplicates and
+   indexes them;
+3. records every file that has left staging in
+   `~/.local/state/photo-importer/archived.txt`.
+
+A file the import leaves in staging is not recorded and is offered again next
+time. A failure or **Cancel** stops the run; finished batches stay recorded,
+so the next run carries on from there. Cancel takes effect on this machine at
+once, but an import already started on the NAS runs to its end. Store files
+are never deleted. Only one run happens at a time.
 
 ## PhotoInbox cleanup
 
