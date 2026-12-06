@@ -110,9 +110,10 @@ nas:
   # Run on the NAS, in photo_inbox, after each batch is staged in its
   # photo-importer/ folder. It must move the staged files into the library.
   import_command: "/usr/local/bin/docker exec photoprism photoprism mv /photoprism/import/photo-importer"
-  # Optional. Run on the NAS once per archive run; every 40-digit hex word it
-  # prints is taken as the SHA-1 of a file already in the library. Store files
-  # with those hashes are recorded as archived without being sent.
+  # Optional. Run on the NAS at the start of an archive run and after each
+  # batch; every 40-digit hex word it prints is taken as the SHA-1 of a file in
+  # the library, and a line "path;mime type;size;SHA-1" also gives its library
+  # path. Store files with those hashes are recorded without being sent.
   index_command: "/usr/local/bin/docker exec photoprism photoprism find -c -n 10000000"
 ```
 
@@ -136,8 +137,18 @@ store then, in batches of up to 200 files or 2 GiB:
 3. runs `import_command` on the NAS — PhotoPrism moves the files into the
    library as `yyyy/mm/yyyymmdd_hhmmss_HASH.ext`, skips duplicates and
    indexes them;
-4. records every file that has left staging in
+4. records every file that has left staging in the archive record,
    `~/.local/state/photo-importer/archived.txt`.
+
+Each record line is tab-separated: the source (`store/path`), the file's
+SHA-1, the path PhotoPrism filed it at below the PhotoLibrary, and when the
+line was written. A file is **verified** when its line has a library path,
+that is, when its SHA-1 was found in the index. A file the import took but the
+index does not list is archived, not verified, as is every file when
+`index_command` is unset. Lines written by earlier versions hold only the
+source; a run checks a store's unverified lines against the index before it
+sends anything, and a store with nothing left to send offers **Verify**
+instead of Archive. A later line for the same source replaces an earlier one.
 
 A file the import leaves in staging is not recorded and is offered again next
 time. A failure or **Cancel** stops the run; finished batches stay recorded,
