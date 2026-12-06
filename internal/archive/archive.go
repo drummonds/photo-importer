@@ -139,6 +139,40 @@ func Scan(store Store, rec *Record) (Status, error) {
 	return st, nil
 }
 
+// Media lists the store's media files that belong in the library (those not
+// filtered), sorted by path.
+func Media(store Store) ([]File, error) {
+	var out []File
+	err := filepath.WalkDir(store.Path, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(store.Path, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		hidden := strings.HasPrefix(rel, ".") || strings.Contains(rel, "/.")
+		if hidden || !mediaExt[strings.ToLower(filepath.Ext(d.Name()))] || store.filtered(rel) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		out = append(out, File{Rel: rel, Size: info.Size()})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("scan store %s: %w", store.Name, err)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Rel < out[j].Rel })
+	return out, nil
+}
+
 // Entry is one line of the archive record: a store file an archive run has
 // dealt with.
 type Entry struct {
