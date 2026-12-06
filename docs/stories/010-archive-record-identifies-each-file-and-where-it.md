@@ -1,4 +1,4 @@
-# 010 — Archive record identifies each file and where it is in the library
+# 010 — Archive record identifies each file and where it is in the library (#36)
 
 Status: accepted
 
