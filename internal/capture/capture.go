@@ -280,6 +280,11 @@ type Row struct {
 	First, Last time.Time // range of the dated files' capture times
 	Offsets     string    // the UTC offsets seen: "+02:00", "none", or each with its count
 	Flags       []string  // what looks wrong, per the story's rules
+
+	// Set by Review.
+	Decision          Decision  // the camera's decision; zero Kind if none
+	Undecided         bool      // flagged, with no decision
+	NewFirst, NewLast time.Time // the range once corrected; zero if unchanged
 }
 
 const none = "none"

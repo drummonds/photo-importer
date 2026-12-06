@@ -68,6 +68,7 @@ func (s Store) filtered(rel string) bool {
 type File struct {
 	Rel  string // path below the store, slash-separated
 	Size int64
+	Mod  time.Time // last modified
 }
 
 var mediaExt = map[string]bool{
@@ -128,7 +129,7 @@ func Scan(store Store, rec *Record) (Status, error) {
 		if err != nil {
 			return err
 		}
-		st.Pending = append(st.Pending, File{Rel: rel, Size: info.Size()})
+		st.Pending = append(st.Pending, File{Rel: rel, Size: info.Size(), Mod: info.ModTime()})
 		st.PendingBytes += info.Size()
 		return nil
 	})
@@ -163,7 +164,7 @@ func Media(store Store) ([]File, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, File{Rel: rel, Size: info.Size()})
+		out = append(out, File{Rel: rel, Size: info.Size(), Mod: info.ModTime()})
 		return nil
 	})
 	if err != nil {
@@ -177,8 +178,9 @@ func Media(store Store) ([]File, error) {
 // dealt with.
 type Entry struct {
 	Store, Rel  string    // the source: store name and path below the store
-	SHA1        string    // the file's identity; "" on lines older than the field
+	SHA1        string    // identity of what was sent; "" on lines older than the field
 	LibraryPath string    // where PhotoPrism filed it, below the PhotoLibrary
+	SourceSHA1  string    // the store file's SHA-1 when a corrected copy was sent; else ""
 	At          time.Time // when the line was written; zero on older lines
 }
 
@@ -188,13 +190,13 @@ func (e Entry) Verified() bool { return e.LibraryPath != "" }
 func (e Entry) key() string { return e.Store + "/" + e.Rel }
 
 // line is the entry as the record stores it: tab-separated source, SHA-1,
-// library path and time.
+// library path, time and source SHA-1.
 func (e Entry) line() string {
 	at := ""
 	if !e.At.IsZero() {
 		at = e.At.UTC().Format(time.RFC3339)
 	}
-	return strings.Join([]string{e.key(), e.SHA1, e.LibraryPath, at}, "\t") + "\n"
+	return strings.Join([]string{e.key(), e.SHA1, e.LibraryPath, at, e.SourceSHA1}, "\t") + "\n"
 }
 
 // Record is the archive record, an append-only text file of entries. A line
@@ -236,6 +238,9 @@ func LoadRecord(path string) (*Record, error) {
 			if e.At, err = time.Parse(time.RFC3339, fields[3]); err != nil {
 				return nil, fmt.Errorf("archive record %s: %w", path, err)
 			}
+		}
+		if len(fields) > 4 {
+			e.SourceSHA1 = fields[4]
 		}
 		r.entries[fields[0]] = e
 	}
@@ -294,7 +299,7 @@ func (r *Record) Put(entries []Entry) error {
 	var b strings.Builder
 	var fresh []Entry
 	for _, e := range entries {
-		if line := e.line(); strings.Count(line, "\t") == 3 && !strings.ContainsAny(strings.TrimSuffix(line, "\n"), "\r\n") {
+		if line := e.line(); strings.Count(line, "\t") == 4 && !strings.ContainsAny(strings.TrimSuffix(line, "\n"), "\r\n") {
 			fresh = append(fresh, e)
 			b.WriteString(line)
 		}
@@ -338,6 +343,12 @@ type Archiver struct {
 	BatchBytes int64
 
 	Now func() time.Time // the clock for record lines; nil means time.Now
+
+	// Corrector, when set, is given each batch before it is hashed and may
+	// write a corrected copy of any of its files under dir (same path below
+	// it), reporting which. Those copies are archived in place of the store
+	// files, which are never changed.
+	Corrector func(store Store, rels []string, dir string) (corrected map[string]bool, err error)
 }
 
 // Progress is the state of a run, reported before the first batch and after
@@ -390,65 +401,110 @@ func (a *Archiver) Run(ctx context.Context, store Store, progress func(Progress)
 		if err := ctx.Err(); err != nil {
 			return res, fmt.Errorf("archive %s: %w", store.Name, err)
 		}
-		entries, err := a.identify(store, batch)
+		copies, corrected, err := a.correct(store, batch)
 		if err != nil {
 			return res, err
 		}
-		var send []Entry
-		var already []Entry
-		for _, e := range entries {
-			if index.Has(e.SHA1) {
-				e.LibraryPath = index.Path(e.SHA1)
-				already = append(already, e)
-			} else {
-				send = append(send, e)
-			}
+		err = a.archiveBatch(ctx, store, batch, copies, corrected, &index, &res)
+		if copies != "" {
+			_ = os.RemoveAll(copies)
 		}
-		if err := a.Record.Put(already); err != nil {
-			return res, fmt.Errorf("archive record: %w", err)
-		}
-		res.Already += len(already)
-		if len(send) == 0 {
-			report()
-			continue
-		}
-		rels := make([]string, len(send))
-		for i, e := range send {
-			rels[i] = e.Rel
-		}
-		if err := a.Inbox.Stage(ctx, store.Path, store.Name, rels); err != nil {
-			return res, err
-		}
-		if _, err := a.Inbox.Import(ctx, a.ImportCommand); err != nil {
-			return res, err
-		}
-		staged, err := a.Inbox.Staged(ctx, store.Name)
 		if err != nil {
 			return res, err
 		}
-		if a.IndexCommand != "" {
-			// What the import filed is in a fresh listing. Failing to get
-			// one leaves the batch archived but unverified.
-			if fresh, err := a.Inbox.Index(ctx, a.IndexCommand); err == nil {
-				index = fresh
-			}
-		}
-		var taken []Entry
-		for _, e := range send {
-			if _, still := slices.BinarySearch(staged, e.Rel); still {
-				res.Left = append(res.Left, e.Rel)
-				continue
-			}
-			e.LibraryPath = index.Path(e.SHA1)
-			taken = append(taken, e)
-		}
-		if err := a.Record.Put(taken); err != nil {
-			return res, fmt.Errorf("archive record: %w", err)
-		}
-		res.Archived += len(taken)
 		report()
 	}
 	return res, nil
+}
+
+// correct asks the Corrector for corrected copies of the batch, in a new
+// temporary folder it returns ("" when there is no Corrector).
+func (a *Archiver) correct(store Store, batch []string) (dir string, corrected map[string]bool, err error) {
+	if a.Corrector == nil {
+		return "", nil, nil
+	}
+	if dir, err = os.MkdirTemp("", "photo-importer-corrected-"); err != nil {
+		return "", nil, err
+	}
+	if corrected, err = a.Corrector(store, batch, dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("correct capture times: %w", err)
+	}
+	return dir, corrected, nil
+}
+
+// archiveBatch checks one batch against the index, sends what the library
+// lacks and records the outcome. It replaces *index with the fresh listing
+// it takes after an import.
+func (a *Archiver) archiveBatch(ctx context.Context, store Store, batch []string, copies string, corrected map[string]bool, indexp *photoinbox.Index, res *Result) error {
+	index := *indexp
+	entries, err := a.identify(store, batch, copies, corrected)
+	if err != nil {
+		return err
+	}
+	var send []Entry
+	var already []Entry
+	for _, e := range entries {
+		if index.Has(e.SHA1) {
+			e.LibraryPath = index.Path(e.SHA1)
+			already = append(already, e)
+		} else {
+			send = append(send, e)
+		}
+	}
+	if err := a.Record.Put(already); err != nil {
+		return fmt.Errorf("archive record: %w", err)
+	}
+	res.Already += len(already)
+	if len(send) == 0 {
+		return nil
+	}
+	var plain, fixed []string
+	for _, e := range send {
+		if corrected[e.Rel] {
+			fixed = append(fixed, e.Rel)
+		} else {
+			plain = append(plain, e.Rel)
+		}
+	}
+	if len(plain) > 0 {
+		if err := a.Inbox.Stage(ctx, store.Path, store.Name, plain); err != nil {
+			return err
+		}
+	}
+	if len(fixed) > 0 {
+		if err := a.Inbox.Stage(ctx, copies, store.Name, fixed); err != nil {
+			return err
+		}
+	}
+	if _, err := a.Inbox.Import(ctx, a.ImportCommand); err != nil {
+		return err
+	}
+	staged, err := a.Inbox.Staged(ctx, store.Name)
+	if err != nil {
+		return err
+	}
+	if a.IndexCommand != "" {
+		// What the import filed is in a fresh listing. Failing to get
+		// one leaves the batch archived but unverified.
+		if fresh, err := a.Inbox.Index(ctx, a.IndexCommand); err == nil {
+			index, *indexp = fresh, fresh
+		}
+	}
+	var taken []Entry
+	for _, e := range send {
+		if _, still := slices.BinarySearch(staged, e.Rel); still {
+			res.Left = append(res.Left, e.Rel)
+			continue
+		}
+		e.LibraryPath = index.Path(e.SHA1)
+		taken = append(taken, e)
+	}
+	if err := a.Record.Put(taken); err != nil {
+		return fmt.Errorf("archive record: %w", err)
+	}
+	res.Archived += len(taken)
+	return nil
 }
 
 func (a *Archiver) now() time.Time {
@@ -458,15 +514,25 @@ func (a *Archiver) now() time.Time {
 	return time.Now()
 }
 
-// identify hashes each of the store's files rels into a record entry.
-func (a *Archiver) identify(store Store, batch []string) ([]Entry, error) {
+// identify hashes each of the batch's files into a record entry: the
+// corrected copy under copies where there is one, and then the store file
+// too, so that the original stays identifiable.
+func (a *Archiver) identify(store Store, batch []string, copies string, corrected map[string]bool) ([]Entry, error) {
 	entries := make([]Entry, 0, len(batch))
 	for _, rel := range batch {
-		sum, err := sha1File(filepath.Join(store.Path, filepath.FromSlash(rel)))
-		if err != nil {
+		e := Entry{Store: store.Name, Rel: rel, At: a.now()}
+		src := filepath.Join(store.Path, filepath.FromSlash(rel))
+		var err error
+		if corrected[rel] {
+			if e.SourceSHA1, err = sha1File(src); err != nil {
+				return nil, fmt.Errorf("hash %s: %w", rel, err)
+			}
+			src = filepath.Join(copies, filepath.FromSlash(rel))
+		}
+		if e.SHA1, err = sha1File(src); err != nil {
 			return nil, fmt.Errorf("hash %s: %w", rel, err)
 		}
-		entries = append(entries, Entry{Store: store.Name, Rel: rel, SHA1: sum, At: a.now()})
+		entries = append(entries, e)
 	}
 	return entries, nil
 }

@@ -140,9 +140,10 @@ store then, in batches of up to 200 files or 2 GiB:
 4. records every file that has left staging in the archive record,
    `~/.local/state/photo-importer/archived.txt`.
 
-Each record line is tab-separated: the source (`store/path`), the file's
-SHA-1, the path PhotoPrism filed it at below the PhotoLibrary, and when the
-line was written. A file is **verified** when its line has a library path,
+Each record line is tab-separated: the source (`store/path`), the SHA-1 of
+what was sent, the path PhotoPrism filed it at below the PhotoLibrary, when the
+line was written, and the store file's SHA-1 when a corrected copy was sent
+(see capture times below). A file is **verified** when its line has a library path,
 that is, when its SHA-1 was found in the index. A file the import took but the
 index does not list is archived, not verified, as is every file when
 `index_command` is unset. Lines written by earlier versions hold only the
@@ -166,7 +167,26 @@ are undated, a time lies in the future, all its files share one second (an
 export stamped them), it wrote no UTC offset, its offset is not the store's
 commonest, or the GPS time is more than a day from the capture time. Times
 come from JPEG EXIF and from the movie header of MP4 and MOV files; other
-formats count as undated files of an unknown camera. Nothing is changed.
+formats count as undated files of an unknown camera.
+
+The table is also a gate. Each flagged camera needs a decision, made on that
+page and kept in `~/.local/state/photo-importer/capture-decisions.json`, and
+until every flagged camera of a store has one the store cannot be archived:
+its panel shows how many cameras are left to decide in place of **Archive**.
+
+| Decision | Meaning | What an archive run sends |
+|---|---|---|
+| accept | the times are right as written, or cannot be bettered | the store files |
+| shift | the clock was wrong by a fixed amount; you give the real time of the camera's first photo | corrected copies, each time moved by that amount |
+| spread | the times were lost; you give a start time and a step in seconds | corrected copies, timed in file-name order from the start |
+
+A corrected copy is the JPEG with its EXIF times overwritten in place, so it
+has the same length and the same image data; the store file is never changed.
+A UTC offset given with a shift or spread replaces an offset the file already
+holds, but none is added to a file without one. Undated files and videos are
+sent as they are whatever the decision. The archive record holds the SHA-1 of
+what was sent and, in a fifth field, the SHA-1 of the store file a corrected
+copy was made from, so the original stays identifiable.
 
 ## PhotoInbox cleanup
 

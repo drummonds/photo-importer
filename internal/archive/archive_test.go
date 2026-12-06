@@ -537,3 +537,70 @@ func TestMediaListsWhatBelongsInTheLibrary(t *testing.T) {
 		t.Errorf("Media = %q, want %q", rels(got), want)
 	}
 }
+
+func TestRunSendsCorrectedCopiesAndKeepsTheOriginalsIdentity(t *testing.T) {
+	f := indexed(t)
+	f.writeAs(t, "a.jpg", "apple")
+	f.writeAs(t, "b.jpg", "beach")
+	f.arch.Now = func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) }
+	var dirs []string
+	f.arch.Corrector = func(store Store, rels []string, dir string) (map[string]bool, error) {
+		dirs = append(dirs, dir)
+		if !slices.Contains(rels, "b.jpg") {
+			return nil, nil
+		}
+		return map[string]bool{"b.jpg": true}, os.WriteFile(filepath.Join(dir, "b.jpg"), []byte("beach, retimed"), 0o644)
+	}
+
+	if _, err := f.arch.Run(context.Background(), f.store, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The library holds the corrected copy; the store file is as it was.
+	if got, _ := os.ReadFile(filepath.Join(f.library, "b.jpg")); string(got) != "beach, retimed" {
+		t.Errorf("library b.jpg = %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(f.store.Path, "b.jpg")); string(got) != "beach" {
+		t.Errorf("store b.jpg = %q", got)
+	}
+	// The record identifies both what was sent and the original.
+	b := f.entry(t, "b.jpg")
+	if b.SHA1 != sha1Of(t, "beach, retimed") || b.SourceSHA1 != sha1Of(t, "beach") || !b.Verified() {
+		t.Errorf("b.jpg recorded as %+v", b)
+	}
+	if a := f.entry(t, "a.jpg"); a.SHA1 != sha1Of(t, "apple") || a.SourceSHA1 != "" {
+		t.Errorf("a.jpg recorded as %+v", a)
+	}
+	again, _ := LoadRecord(f.rec.Path())
+	if got, _ := again.Get(f.store, "b.jpg"); got != b {
+		t.Errorf("reloaded %+v, want %+v", got, b)
+	}
+	for _, d := range dirs {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Errorf("corrected copies left behind in %s", d)
+		}
+	}
+
+	// A second run finds the corrected copy already in the library.
+	f.rec, _ = LoadRecord(filepath.Join(t.TempDir(), "fresh.txt"))
+	f.arch.Record = f.rec
+	res, err := f.arch.Run(context.Background(), f.store, nil)
+	if err != nil || res.Already != 2 || res.Archived != 0 {
+		t.Errorf("second run: %+v, %v; want both already in the library", res, err)
+	}
+	if b := f.entry(t, "b.jpg"); b.SourceSHA1 != sha1Of(t, "beach") {
+		t.Errorf("second run recorded b.jpg as %+v", b)
+	}
+}
+
+func TestRunStopsWhenCorrectionFails(t *testing.T) {
+	f := newFixture(t, "a.jpg")
+	f.arch.Corrector = func(Store, []string, string) (map[string]bool, error) {
+		return nil, os.ErrPermission
+	}
+	if _, err := f.arch.Run(context.Background(), f.store, nil); err == nil {
+		t.Fatal("want an error")
+	}
+	if len(f.inLibrary(t)) != 0 || f.rec.Len() != 0 {
+		t.Error("files were sent or recorded despite the failed correction")
+	}
+}
