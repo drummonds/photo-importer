@@ -141,7 +141,7 @@ func TestReviewMarksDecisionsAndCorrectedRange(t *testing.T) {
 	must(d.Set("lexa", "B", Decision{Kind: Spread, Start: at("2026-08-01 12:00:00"), Step: time.Minute}))
 	must(d.Set("lexa", "E", Decision{Kind: Accept}))
 
-	got, undecided := Review(rows, d, "lexa")
+	got, undecided := Review(rows, d, "lexa", Window{})
 	if undecided != 1 { // C is flagged with no decision; D is not flagged
 		t.Errorf("undecided = %d, want 1", undecided)
 	}
@@ -246,5 +246,127 @@ func TestCorrectWithNoDecisionsReadsNothing(t *testing.T) {
 	corrected, err := d.Correct("lexa", "/does/not/exist", []string{"a.jpg"}, []string{"a.jpg"}, t.TempDir())
 	if err != nil || len(corrected) != 0 {
 		t.Errorf("Correct = %v, %v; want nothing and no error", corrected, err)
+	}
+}
+
+func TestEstimateIsTheBulkOfTheUnflaggedCamerasPhotos(t *testing.T) {
+	var infos []Info
+	// A hundred good photos a minute apart, one stray early and one stray late.
+	for i := range 100 {
+		infos = append(infos, Info{Camera: "Good", Taken: at("2026-08-01 10:00:00").Add(time.Duration(i) * time.Minute), Offset: "+02:00"})
+	}
+	infos = append(infos,
+		Info{Camera: "Good", Taken: at("2026-07-16 09:00:00"), Offset: "+02:00"},
+		Info{Camera: "Good", Taken: at("2026-08-20 09:00:00"), Offset: "+02:00"},
+		Info{Camera: "Fast", Taken: at("2073-03-04 04:00:00"), Offset: "+02:00"},  // flagged: not counted
+		Info{Camera: "video .mov", Taken: at("2026-09-01 10:00:00"), Offset: UTC}, // UTC: not counted
+		Info{Camera: "Good"}, // undated
+	)
+	rows := Table(infos, at("2026-12-06 12:00:00"))
+	w := Estimate(infos, rows)
+	f := func(v time.Time) string { return v.Format("2006-01-02 15:04:05") }
+	// 102 dated photos of Good; undated makes Good flagged? No: undated is a flag, so use a clean camera.
+	_ = f
+	if !w.IsZero() {
+		t.Errorf("Good has an undated file, so no camera is unflagged: window = %+v", w)
+	}
+
+	infos = infos[:len(infos)-1]
+	rows = Table(infos, at("2026-12-06 12:00:00"))
+	w = Estimate(infos, rows)
+	if f(w.Start) != "2026-08-01 10:01:00" || f(w.End) != "2026-08-01 11:38:00" {
+		t.Errorf("window = %s to %s", f(w.Start), f(w.End))
+	}
+}
+
+func TestInWindowFlagsCamerasMostlyOutside(t *testing.T) {
+	infos := []Info{
+		info("Good", "2026-08-01 10:00:00", "+02:00"),
+		info("Good", "2026-08-01 12:00:00", "+02:00"),
+		info("Good", "2026-07-25 09:00:00", "+02:00"), // a stray: one of three
+		info("Late", "2026-08-03 19:23:00", "+02:00"),
+		info("Late", "2026-08-03 19:25:00", "+02:00"),
+		info("Late", "2026-08-01 11:00:00", "+02:00"),
+		info("Half", "2026-08-01 11:00:00", "+02:00"),
+		info("Half", "2026-08-09 11:00:00", "+02:00"),
+		info("video .mov", "2026-09-01 10:00:00", UTC),
+	}
+	rows := Table(infos, at("2026-12-06 12:00:00"))
+	w := Window{Start: at("2026-08-01 00:00:00"), End: at("2026-08-02 23:59:59")}
+	got := map[string][]string{}
+	for _, r := range InWindow(rows, infos, w) {
+		got[r.Camera] = r.Flags
+	}
+	if len(got["Good"]) != 0 || len(got["Half"]) != 0 || len(got["video .mov"]) != 0 {
+		t.Errorf("flags = %v", got)
+	}
+	if !slices.Equal(got["Late"], []string{"2 of 3 outside the event"}) {
+		t.Errorf("Late flags = %v", got["Late"])
+	}
+	// No window: nothing is flagged, and the rows passed in are not altered.
+	for _, r := range InWindow(rows, infos, Window{}) {
+		if len(r.Flags) != 0 {
+			t.Errorf("%s flagged with no window: %v", r.Camera, r.Flags)
+		}
+	}
+	for _, r := range rows {
+		if len(r.Flags) != 0 {
+			t.Errorf("InWindow altered its input: %s %v", r.Camera, r.Flags)
+		}
+	}
+}
+
+func TestSuggest(t *testing.T) {
+	w := Window{Start: at("2026-07-31 12:00:00"), End: at("2026-08-02 20:00:00")}
+	cases := map[string]struct {
+		row  Row
+		w    Window
+		want Decision
+	}{
+		"same second: spread from the start": {Row{Files: 8, First: at("2026-08-03 19:57:16"), Last: at("2026-08-03 19:57:16"), Flags: []string{"all at the same second", "no UTC offset"}}, w,
+			Decision{Kind: Spread, Start: w.Start, Step: time.Minute}},
+		"future: shift to the start": {Row{Files: 2, First: at("2073-03-04 04:00:00"), Last: at("2073-03-04 06:00:00"), Flags: []string{"dated in the future"}}, w,
+			Decision{Kind: Shift, Shift: w.Start.Sub(at("2073-03-04 04:00:00"))}},
+		"outside: shift to the start": {Row{Files: 3, Outside: 2, First: at("2026-08-03 19:23:00"), Last: at("2026-08-03 19:25:00"), Flags: []string{"2 of 3 outside the event"}}, w,
+			Decision{Kind: Shift, Shift: w.Start.Sub(at("2026-08-03 19:23:00"))}},
+		"offset only: accept": {Row{Files: 3, First: at("2026-08-01 10:00:00"), Last: at("2026-08-01 11:00:00"), Flags: []string{"no UTC offset"}}, w, Decision{Kind: Accept}},
+		"no window: accept":   {Row{Files: 2, First: at("2073-03-04 04:00:00"), Last: at("2073-03-04 06:00:00"), Flags: []string{"dated in the future"}}, Window{}, Decision{Kind: Accept}},
+		"not flagged: none":   {Row{Files: 3, First: at("2026-08-01 10:00:00"), Last: at("2026-08-01 11:00:00")}, w, Decision{}},
+	}
+	for name, c := range cases {
+		if got := Suggest(c.row, c.w); got != c.want {
+			t.Errorf("%s: %+v, want %+v", name, got, c.want)
+		}
+	}
+}
+
+func TestEventWindowIsKeptWithTheDecisions(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "d.json")
+	d, _ := LoadDecisions(p)
+	if _, ok := d.Event("lexa"); ok {
+		t.Error("a new file holds an event window")
+	}
+	w := Window{Start: at("2026-07-31 12:00:00"), End: at("2026-08-02 20:00:00")}
+	if err := d.SetEvent("lexa", w); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Set("lexa", "X", Decision{Kind: Accept}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetEvent("lexa", Window{Start: w.End, End: w.Start}); err == nil {
+		t.Error("a window that finishes before it starts was accepted")
+	}
+	again, _ := LoadDecisions(p)
+	if got, ok := again.Event("lexa"); !ok || !got.Start.Equal(w.Start) || !got.End.Equal(w.End) {
+		t.Errorf("reloaded %+v, %v", got, ok)
+	}
+	if _, ok := again.Get("lexa", "X"); !ok {
+		t.Error("decision lost")
+	}
+	if err := again.SetEvent("lexa", Window{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := again.Event("lexa"); ok {
+		t.Error("cleared window still held")
 	}
 }

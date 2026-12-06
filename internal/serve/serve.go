@@ -161,6 +161,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /cleanup", s.cleanupPage)
 	mux.HandleFunc("GET /times", s.timesPage)
 	mux.HandleFunc("POST /times/decide", s.decide)
+	mux.HandleFunc("POST /times/event", s.setEvent)
 	mux.HandleFunc("POST /cleanup", s.cleanup)
 	favicon.Register(mux)
 	mux.HandleFunc("GET /assets/bulma.min.css", lofigui.ServeBulma)
@@ -287,9 +288,10 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 // files change.
 type cameraTable struct {
 	signature string
-	rows      []capture.Row
-	files     int // media files read
-	unread    int // media files that could not be opened
+	infos     []capture.Info
+	rows      []capture.Row // flags that need no event window
+	files     int           // media files read
+	unread    int           // media files that could not be opened
 	err       string
 }
 
@@ -325,7 +327,7 @@ func (s *Server) table(store archive.Store) cameraTable {
 		}
 		infos = append(infos, info)
 	}
-	t.rows, t.files = capture.Table(infos, time.Now()), len(infos)
+	t.infos, t.rows, t.files = infos, capture.Table(infos, time.Now()), len(infos)
 	s.mu.Lock()
 	if s.tables == nil {
 		s.tables = map[string]cameraTable{}
@@ -341,7 +343,46 @@ func (s *Server) reviewed(store archive.Store) ([]capture.Row, int) {
 	if s.cfg.Decisions == nil {
 		return nil, 0
 	}
-	return capture.Review(s.table(store).rows, s.cfg.Decisions, store.Name)
+	t := s.table(store)
+	w, _ := s.window(store, t)
+	return capture.Review(capture.InWindow(t.rows, t.infos, w), s.cfg.Decisions, store.Name, w)
+}
+
+// window is the store's event window: the one set, else the estimate.
+func (s *Server) window(store archive.Store, t cameraTable) (w capture.Window, set bool) {
+	if w, set = s.cfg.Decisions.Event(store.Name); set {
+		return w, true
+	}
+	return capture.Estimate(t.infos, t.rows), false
+}
+
+// timesRow is a row of the capture times page: the reviewed camera and what
+// its decision form starts with, which is its decision or else the
+// suggestion.
+type timesRow struct {
+	capture.Row
+	Suggested                                 string // the suggested kind, when the form shows a suggestion
+	FormKind, FormFirst, FormStep, FormOffset string
+}
+
+const formTime = "2006-01-02T15:04:05"
+
+func formRow(r capture.Row) timesRow {
+	row := timesRow{Row: r}
+	dec := r.Decision
+	if dec.Kind == "" {
+		dec = r.Suggestion
+		row.Suggested = string(dec.Kind)
+	}
+	row.FormKind, row.FormOffset = string(dec.Kind), dec.Offset
+	switch {
+	case dec.Kind == capture.Shift && !r.First.IsZero():
+		row.FormFirst = r.First.Add(dec.Shift).Format(formTime)
+	case dec.Kind == capture.Spread:
+		row.FormFirst = dec.Start.Format(formTime)
+		row.FormStep = strconv.FormatFloat(dec.Step.Seconds(), 'f', -1, 64)
+	}
+	return row
 }
 
 func (s *Server) store(name string) *archive.Store {
@@ -367,10 +408,17 @@ func (s *Server) timesPage(w http.ResponseWriter, r *http.Request) {
 	ctx["view"] = "times"
 	ctx["store"] = store
 	ctx["list_err"], ctx["files"], ctx["unread"] = t.err, t.files, t.unread
-	ctx["rows"], ctx["gate"] = t.rows, s.cfg.Decisions != nil
+	ctx["gate"] = s.cfg.Decisions != nil
+	rows := t.rows
 	if s.cfg.Decisions != nil {
-		ctx["rows"], ctx["undecided"] = s.reviewed(*store)
+		rows, ctx["undecided"] = s.reviewed(*store)
+		ctx["event"], ctx["event_set"] = s.window(*store, t)
 	}
+	form := make([]timesRow, len(rows))
+	for i, r := range rows {
+		form[i] = formRow(r)
+	}
+	ctx["rows"] = form
 	if err := s.ctrl.RenderTemplate(w, ctx); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
@@ -385,6 +433,31 @@ func parseTime(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("%q is not a date and time", s)
+}
+
+// setEvent sets or clears a store's event window.
+func (s *Server) setEvent(w http.ResponseWriter, r *http.Request) {
+	store := s.store(r.FormValue("store"))
+	if store == nil || s.cfg.Decisions == nil {
+		http.Error(w, "no such store", http.StatusNotFound)
+		return
+	}
+	var window capture.Window
+	if r.FormValue("clear") == "" {
+		var err error
+		if window.Start, err = parseTime(r.FormValue("start")); err == nil {
+			window.End, err = parseTime(r.FormValue("end"))
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	if err := s.cfg.Decisions.SetEvent(store.Name, window); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/times?store="+url.QueryEscape(store.Name), http.StatusSeeOther)
 }
 
 // decide records the decision for one camera of a store.
@@ -547,6 +620,21 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
         {{if .unread}}{{.unread}} file(s) could not be opened.{{end}}</p>
       {{if .list_err}}<div class="notification is-danger is-light">{{.list_err}}</div>{{end}}
       {{if .gate}}
+      <div class="box" data-event-start="{{if not .event.IsZero}}{{.event.Start.Format "2006-01-02 15:04:05"}}{{end}}" data-event-end="{{if not .event.IsZero}}{{.event.End.Format "2006-01-02 15:04:05"}}{{end}}" data-event-set="{{.event_set}}">
+        <p class="mb-2"><strong>Event</strong>:
+          {{if .event.IsZero}}no window. Every camera is flagged, so none can be estimated; set one below.
+          {{else}}{{.event.Start.Format "Mon 2 Jan 2006 15:04"}} to {{.event.End.Format "Mon 2 Jan 2006 15:04"}}
+          {{if .event_set}}<span class="tag is-info is-light">set by you</span>{{else}}<span class="tag is-light">estimated</span>
+          from the middle 96% of the photos of cameras with no flag{{end}}{{end}}.
+          A camera with most of its photos outside the window is flagged.</p>
+        <form method="post" action="/times/event" class="is-flex is-flex-wrap-wrap is-align-items-center" style="gap:.4rem">
+          <input type="hidden" name="store" value="{{.store.Name}}">
+          <span>Start</span><input class="input is-small" style="width:13rem" type="datetime-local" name="start" {{if not .event.IsZero}}value="{{.event.Start.Format "2006-01-02T15:04"}}"{{end}}>
+          <span>Finish</span><input class="input is-small" style="width:13rem" type="datetime-local" name="end" {{if not .event.IsZero}}value="{{.event.End.Format "2006-01-02T15:04"}}"{{end}}>
+          <button class="button is-small is-link">Set the event window</button>
+          {{if .event_set}}<button class="button is-small" name="clear" value="1">Back to the estimate</button>{{end}}
+        </form>
+      </div>
       {{if .undecided}}
       <div class="notification is-warning is-light"><strong>{{.undecided}} flagged camera(s) still to decide.</strong>
         The store cannot be archived until each has a decision.</div>
@@ -564,7 +652,7 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
       <table class="table is-narrow is-striped">
         <thead><tr><th>Camera</th><th class="has-text-right">Files</th><th>First</th><th>Last</th><th>UTC offset</th><th>Flags</th>{{if .gate}}<th>Decision</th>{{end}}</tr></thead>
         {{range .rows}}
-        <tr data-camera="{{.Camera}}" data-files="{{.Files}}" data-undecided="{{.Undecided}}">
+        <tr data-camera="{{.Camera}}" data-files="{{.Files}}" data-undecided="{{.Undecided}}"{{if .Suggested}} data-suggested="{{.Suggested}}"{{end}}>
           <td>{{.Camera}}</td><td class="has-text-right">{{.Files}}</td>
           <td>{{if not .First.IsZero}}{{.First.Format "2006-01-02 15:04:05"}}{{end}}</td>
           <td>{{if not .Last.IsZero}}{{.Last.Format "2006-01-02 15:04:05"}}{{end}}</td>
@@ -575,17 +663,18 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
               {{if not .NewFirst.IsZero}}becomes {{.NewFirst.Format "2006-01-02 15:04:05"}} to {{.NewLast.Format "2006-01-02 15:04:05"}}{{end}}
               {{if .Decision.Offset}}at {{.Decision.Offset}}{{end}}{{end}}
             {{if or .Flags .Decision.Kind}}
+            {{if .Suggested}}<span class="tag is-warning is-light">suggested: {{.Suggested}}</span> check, then save{{end}}
             <form method="post" action="/times/decide" class="is-flex is-flex-wrap-wrap is-align-items-center mt-1" style="gap:.4rem">
               <input type="hidden" name="store" value="{{$.store.Name}}"><input type="hidden" name="camera" value="{{.Camera}}">
               <div class="select is-small"><select name="kind">
-                <option value="accept"{{if eq .Decision.Kind "accept"}} selected{{end}}>accept</option>
-                <option value="shift"{{if eq .Decision.Kind "shift"}} selected{{end}}>shift: first photo really at</option>
-                <option value="spread"{{if eq .Decision.Kind "spread"}} selected{{end}}>spread: start at</option>
+                <option value="accept"{{if eq .FormKind "accept"}} selected{{end}}>accept</option>
+                <option value="shift"{{if eq .FormKind "shift"}} selected{{end}}>shift: first photo really at</option>
+                <option value="spread"{{if eq .FormKind "spread"}} selected{{end}}>spread: start at</option>
                 {{if .Decision.Kind}}<option value="clear">clear the decision</option>{{end}}
               </select></div>
-              <input class="input is-small" style="width:13rem" type="datetime-local" step="1" name="first" {{if not .NewFirst.IsZero}}value="{{.NewFirst.Format "2006-01-02T15:04:05"}}"{{end}}>
-              <input class="input is-small" style="width:6rem" name="step" placeholder="step, s" {{if .Decision.Step}}value="{{.Decision.Step.Seconds}}"{{end}}>
-              <input class="input is-small" style="width:6rem" name="offset" placeholder="+02:00" value="{{.Decision.Offset}}">
+              <input class="input is-small" style="width:13rem" type="datetime-local" step="1" name="first" {{if .FormFirst}}value="{{.FormFirst}}"{{end}}>
+              <input class="input is-small" style="width:6rem" name="step" placeholder="step, s" {{if .FormStep}}value="{{.FormStep}}"{{end}}>
+              <input class="input is-small" style="width:6rem" name="offset" placeholder="+02:00" value="{{.FormOffset}}">
               <button class="button is-small is-link">Save</button>
             </form>{{end}}
           </td>{{end}}
