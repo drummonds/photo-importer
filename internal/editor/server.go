@@ -331,8 +331,20 @@ func (e *Editor) thumb(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	key := hashKey(rel, strconv.FormatInt(fi.Size(), 10), fi.ModTime().UTC().Format("20060102T150405.000"), strconv.Itoa(ThumbSize))
-	cached := filepath.Join(e.CacheDir, key+".jpg")
+	ServeThumbnail(w, r, e.CacheDir, src)
+}
+
+// ServeThumbnail serves a thumbnail of the image file src from the cache
+// folder, generating it on first request. The cache key covers path, size
+// and mtime, so an edited file re-renders.
+func ServeThumbnail(w http.ResponseWriter, r *http.Request, cacheDir, src string) {
+	fi, err := os.Stat(src)
+	if err != nil || fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	key := hashKey(src, strconv.FormatInt(fi.Size(), 10), fi.ModTime().UTC().Format("20060102T150405.000"), strconv.Itoa(ThumbSize))
+	cached := filepath.Join(cacheDir, key+".jpg")
 	if _, err := os.Stat(cached); err != nil {
 		img, err := thumbnail(src, ThumbSize)
 		if err != nil {

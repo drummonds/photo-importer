@@ -193,6 +193,12 @@ minute apart, when all its photos share one second; shift its first photo to
 the event start when it is dated in the future or outside the event; accept
 otherwise. Put in the real time where you know it.
 
+A camera's name in the table opens its photos: thumbnails in file-name order
+(the order a spread uses), each with its capture time and, once the camera has
+a shift or spread decision, the time it will be sent with. A thumbnail opens
+the file itself. Use it to see what a camera shot and to line its pictures up
+with another camera's before deciding.
+
 A corrected copy is the JPEG with its EXIF times overwritten in place, so it
 has the same length and the same image data; the store file is never changed.
 A UTC offset given with a shift or spread replaces an offset the file already

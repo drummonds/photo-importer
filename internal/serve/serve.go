@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
 	"git.bytestone.uk/hum3/photo-importer/internal/capture"
 	"git.bytestone.uk/hum3/photo-importer/internal/dedupe"
+	"git.bytestone.uk/hum3/photo-importer/internal/editor"
 	"git.bytestone.uk/hum3/photo-importer/internal/favicon"
 	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
 )
@@ -48,6 +51,9 @@ type Config struct {
 	// Decisions holds the per-camera capture-time decisions. When set, a
 	// store with a flagged camera that has no decision cannot be archived.
 	Decisions *capture.Decisions
+
+	// CacheDir is where thumbnails for the camera photos page are kept.
+	CacheDir string
 }
 
 // folderSize is what the page knows of a folder's size.
@@ -162,6 +168,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /times", s.timesPage)
 	mux.HandleFunc("POST /times/decide", s.decide)
 	mux.HandleFunc("POST /times/event", s.setEvent)
+	mux.HandleFunc("GET /times/photos", s.photosPage)
+	mux.HandleFunc("GET /thumb", s.thumb)
+	mux.HandleFunc("GET /photo", s.photo)
 	mux.HandleFunc("POST /cleanup", s.cleanup)
 	favicon.Register(mux)
 	mux.HandleFunc("GET /assets/bulma.min.css", lofigui.ServeBulma)
@@ -288,10 +297,11 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 // files change.
 type cameraTable struct {
 	signature string
-	infos     []capture.Info
-	rows      []capture.Row // flags that need no event window
-	files     int           // media files read
-	unread    int           // media files that could not be opened
+	rels      []string       // the media files read, by path
+	infos     []capture.Info // what each of rels says, in step with it
+	rows      []capture.Row  // flags that need no event window
+	files     int            // media files read
+	unread    int            // media files that could not be opened
 	err       string
 }
 
@@ -326,6 +336,7 @@ func (s *Server) table(store archive.Store) cameraTable {
 			continue
 		}
 		infos = append(infos, info)
+		t.rels = append(t.rels, f.Rel)
 	}
 	t.infos, t.rows, t.files = infos, capture.Table(infos, time.Now()), len(infos)
 	s.mu.Lock()
@@ -433,6 +444,93 @@ func parseTime(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("%q is not a date and time", s)
+}
+
+// cameraPhoto is one file on a camera's photos page.
+type cameraPhoto struct {
+	Rel      string
+	Image    bool      // a thumbnail can be made of it
+	Taken    time.Time // zero if undated
+	NewTaken time.Time // the time it will be sent with; zero if unchanged
+}
+
+var thumbExt = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true}
+
+// photosPage shows one camera's files in name order, each with its capture
+// time and the time its camera's decision will give it.
+func (s *Server) photosPage(w http.ResponseWriter, r *http.Request) {
+	store := s.store(r.FormValue("store"))
+	if store == nil {
+		http.Error(w, "no such store", http.StatusNotFound)
+		return
+	}
+	camera := r.FormValue("camera")
+	var dec capture.Decision
+	if s.cfg.Decisions != nil {
+		dec, _ = s.cfg.Decisions.Get(store.Name, camera)
+	}
+	t := s.table(*store)
+	var photos []cameraPhoto
+	place := 0
+	for i, rel := range t.rels { // sorted by path
+		info := t.infos[i]
+		if info.Camera != camera {
+			continue
+		}
+		p := cameraPhoto{Rel: rel, Taken: info.Taken, Image: thumbExt[strings.ToLower(filepath.Ext(rel))]}
+		if capture.Correctable(rel, info) {
+			if to := dec.Apply(info.Taken, place); !to.Equal(info.Taken) {
+				p.NewTaken = to
+			}
+			place++
+		}
+		photos = append(photos, p)
+	}
+	if len(photos) == 0 {
+		http.Error(w, "no such camera in the store", http.StatusNotFound)
+		return
+	}
+	ctx := s.ctrl.StateDict(r)
+	ctx["view"] = "photos"
+	ctx["store"], ctx["camera"], ctx["photos"], ctx["decision"] = store, camera, photos, dec
+	if err := s.ctrl.RenderTemplate(w, ctx); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// mediaFile is the path of the store media file a request names with its
+// store and rel parameters, or "" when there is no such file.
+func (s *Server) mediaFile(r *http.Request) string {
+	store, rel := s.store(r.FormValue("store")), r.FormValue("rel")
+	if store == nil || !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return ""
+	}
+	if i, found := slices.BinarySearch(s.table(*store).rels, rel); !found || i < 0 {
+		return ""
+	}
+	return filepath.Join(store.Path, filepath.FromSlash(rel))
+}
+
+func (s *Server) thumb(w http.ResponseWriter, r *http.Request) {
+	src := s.mediaFile(r)
+	if src == "" || s.cfg.CacheDir == "" || !thumbExt[strings.ToLower(filepath.Ext(src))] {
+		http.NotFound(w, r)
+		return
+	}
+	if err := os.MkdirAll(s.cfg.CacheDir, 0o755); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	editor.ServeThumbnail(w, r, s.cfg.CacheDir, src)
+}
+
+func (s *Server) photo(w http.ResponseWriter, r *http.Request) {
+	src := s.mediaFile(r)
+	if src == "" {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, src)
 }
 
 // setEvent sets or clears a store's event window.
@@ -613,7 +711,22 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
   </nav>
   <section class="section pt-4">
     <div class="container">
-      {{if eq .view "times"}}
+      {{if eq .view "photos"}}
+      <h2 class="title is-5">{{.camera}}: {{len .photos}} file(s) in {{.store.Name}}</h2>
+      <p class="mb-3">In file-name order, the order a spread uses. Each shows the capture time its file holds
+        {{if .decision.Kind}}and, where the camera's <span class="tag is-success is-light">{{.decision.Kind}}</span> decision changes it, the time it will be sent with{{end}}.
+        <a href="/times?store={{.store.Name}}">Back to the capture times</a></p>
+      <div class="is-flex is-flex-wrap-wrap" style="gap:.75rem">
+        {{range .photos}}
+        <div class="box p-2 mb-0" style="width:340px" data-photo="{{.Rel}}">
+          <a href="/photo?store={{$.store.Name}}&amp;rel={{.Rel}}" target="_blank">{{if .Image}}<img loading="lazy" src="/thumb?store={{$.store.Name}}&amp;rel={{.Rel}}" alt="{{.Rel}}" style="max-width:320px;max-height:320px">{{else}}open the file{{end}}</a>
+          <p class="is-size-7"><strong>{{.Rel}}</strong><br>
+            {{if .Taken.IsZero}}undated{{else}}{{.Taken.Format "2006-01-02 15:04:05"}}{{end}}
+            {{if not .NewTaken.IsZero}}<br><span class="has-text-success-dark">becomes {{.NewTaken.Format "2006-01-02 15:04:05"}}</span>{{end}}</p>
+        </div>
+        {{end}}
+      </div>
+      {{else if eq .view "times"}}
       <h2 class="title is-5">Capture times: {{.store.Name}}</h2>
       <p class="mb-3"><code>{{.store.Path}}</code> — {{.files}} media file(s) by camera, most files first.
         Times are as each camera wrote them; a video's time is UTC.
@@ -653,7 +766,7 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
         <thead><tr><th>Camera</th><th class="has-text-right">Files</th><th>First</th><th>Last</th><th>UTC offset</th><th>Flags</th>{{if .gate}}<th>Decision</th>{{end}}</tr></thead>
         {{range .rows}}
         <tr data-camera="{{.Camera}}" data-files="{{.Files}}" data-undecided="{{.Undecided}}"{{if .Suggested}} data-suggested="{{.Suggested}}"{{end}}>
-          <td>{{.Camera}}</td><td class="has-text-right">{{.Files}}</td>
+          <td><a href="/times/photos?store={{$.store.Name}}&amp;camera={{.Camera}}" title="look at this camera's photos">{{.Camera}}</a></td><td class="has-text-right">{{.Files}}</td>
           <td>{{if not .First.IsZero}}{{.First.Format "2006-01-02 15:04:05"}}{{end}}</td>
           <td>{{if not .Last.IsZero}}{{.Last.Format "2006-01-02 15:04:05"}}{{end}}</td>
           <td>{{.Offsets}}</td>

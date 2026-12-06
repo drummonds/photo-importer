@@ -515,6 +515,9 @@ func runServe(args []string) int {
 		return 1
 	}
 	sc := serve.Config{Record: rec, Decisions: decisions, Library: "not configured (nas.photo_library)"}
+	if cacheRoot, err := os.UserCacheDir(); err == nil {
+		sc.CacheDir = filepath.Join(cacheRoot, "photo-importer", "thumbs")
+	}
 	for _, s := range cfg.PhotoStores() {
 		sc.Stores = append(sc.Stores, archive.Store{Name: s.Name, Path: s.Path, Exclude: s.Exclude})
 	}
