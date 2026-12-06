@@ -471,3 +471,49 @@ func TestStorePanelAccountsForEveryFile(t *testing.T) {
 		"Files in the store", "Not photos or videos", "Filtered by exclude patterns",
 		"Media for the PhotoLibrary", "Archived", "To archive")
 }
+
+// photoprismIndex lists $LIBRARY as PhotoPrism does: path;mime;size;SHA-1.
+const photoprismIndex = `cd "$LIBRARY" && for f in *; do echo "2024/01/$f;image/jpeg;1 MB;$(sha1sum < "$f" | cut -c1-40)"; done`
+
+func TestPanelSplitsArchivedIntoVerifiedAndNot(t *testing.T) {
+	f := newFixture(t, true, "a.jpg", "b.jpg")
+	if err := f.srv.cfg.Record.Put([]archive.Entry{
+		{Store: "phone", Rel: "a.jpg", SHA1: "aa", LibraryPath: "2024/01/a.jpg"},
+		{Store: "phone", Rel: "b.jpg"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, f.page(t), `data-archived="2"`, `data-verified="1"`, `data-unverified="1"`,
+		"Verified in the library", "Not verified")
+}
+
+func TestVerifyButtonChecksEarlierArchivedFiles(t *testing.T) {
+	f := newFixture(t, true, "a.jpg") // 1024 zero bytes
+	if err := os.WriteFile(filepath.Join(f.library, "20240101_ABCD.jpg"), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.cfg.Archiver.IndexCommand = photoprismIndex
+	if err := f.srv.cfg.Record.Add(f.store, []string{"a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing to send, but one line to verify: the button says so.
+	mustContain(t, f.page(t), "Verify 1 file(s)")
+
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	f.srv.Wait()
+	page := f.page(t)
+	mustContain(t, page, "verified 1 file(s) in the library", `data-verified="1"`, `data-unverified="0"`)
+	if strings.Contains(page, "Verify 1 file(s)") {
+		t.Error("Verify button still offered")
+	}
+}
+
+func TestNoVerifyButtonWithoutAnIndexCommand(t *testing.T) {
+	f := newFixture(t, true, "a.jpg")
+	if err := f.srv.cfg.Record.Add(f.store, []string{"a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(f.page(t), "Verify 1 file(s)") {
+		t.Error("Verify offered though no index command is configured")
+	}
+}
