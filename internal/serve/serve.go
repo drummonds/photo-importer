@@ -5,9 +5,12 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +44,10 @@ type Config struct {
 	// They are slow, so the server calls them in the background. Nil means
 	// the folder cannot be measured and the page shows no size for it.
 	LibrarySize, InboxSize func(context.Context) (int64, error)
+
+	// Decisions holds the per-camera capture-time decisions. When set, a
+	// store with a flagged camera that has no decision cannot be archived.
+	Decisions *capture.Decisions
 }
 
 // folderSize is what the page knows of a folder's size.
@@ -80,8 +87,9 @@ type Server struct {
 	listed        *photoinbox.Plan // the cleanup the page last listed, until it is used
 	cleanupMsg    string           // one-shot result of the last cleanup
 	cleanupFailed bool
-	last          string // outcome of the most recent finished run
-	failed        bool   // whether that outcome was a failure
+	tables        map[string]cameraTable // each store's capture times, by store name
+	last          string                 // outcome of the most recent finished run
+	failed        bool                   // whether that outcome was a failure
 }
 
 // run is one archive in progress.
@@ -152,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /cancel", s.cancel)
 	mux.HandleFunc("GET /cleanup", s.cleanupPage)
 	mux.HandleFunc("GET /times", s.timesPage)
+	mux.HandleFunc("POST /times/decide", s.decide)
 	mux.HandleFunc("POST /cleanup", s.cleanup)
 	favicon.Register(mux)
 	mux.HandleFunc("GET /assets/bulma.min.css", lofigui.ServeBulma)
@@ -166,6 +175,7 @@ type storeRow struct {
 	Media, Archived, Pending     int
 	Filtered, Files, NotMedia    int
 	Verified, Unverified         int
+	Undecided                    int  // flagged cameras with no capture-time decision
 	CanVerify                    bool // unverified lines and an index to check them against
 }
 
@@ -182,6 +192,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		row.Verified, row.Unverified = status.Verified, status.Archived-status.Verified
 		row.CanVerify = row.Unverified > 0 && s.cfg.Archiver != nil && s.cfg.Archiver.IndexCommand != ""
 		row.PendingSize = dedupe.HumanSize(status.PendingBytes)
+		_, row.Undecided = s.reviewed(st)
 		rows = append(rows, row)
 	}
 
@@ -221,6 +232,11 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 	}
 	if store == nil {
 		http.Error(w, "no such store", http.StatusNotFound)
+		return
+	}
+
+	if _, undecided := s.reviewed(*store); undecided > 0 {
+		http.Error(w, fmt.Sprintf("%d flagged camera(s) of %s have no capture-time decision", undecided, store.Name), http.StatusConflict)
 		return
 	}
 
@@ -267,40 +283,172 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// timesPage tabulates a store's media files by camera, with the range of
-// their capture times, so that cameras with wrong clocks stand out.
-func (s *Server) timesPage(w http.ResponseWriter, r *http.Request) {
-	var store *archive.Store
-	for i := range s.cfg.Stores {
-		if s.cfg.Stores[i].Name == r.FormValue("store") {
-			store = &s.cfg.Stores[i]
+// cameraTable is a store's capture times by camera, kept until the store's
+// files change.
+type cameraTable struct {
+	signature string
+	rows      []capture.Row
+	files     int // media files read
+	unread    int // media files that could not be opened
+	err       string
+}
+
+// table reads the capture metadata of the store's media files, or returns
+// the table it built last time if the files are as they were.
+func (s *Server) table(store archive.Store) cameraTable {
+	files, err := archive.Media(store)
+	var size int64
+	var newest time.Time
+	for _, f := range files {
+		size += f.Size
+		if f.Mod.After(newest) {
+			newest = f.Mod
 		}
 	}
-	if store == nil {
-		http.Error(w, "no such store", http.StatusNotFound)
-		return
+	signature := fmt.Sprintf("%d/%d/%d", len(files), size, newest.UnixNano())
+	s.mu.Lock()
+	t, ok := s.tables[store.Name]
+	s.mu.Unlock()
+	if ok && err == nil && t.signature == signature {
+		return t
 	}
-	ctx := s.ctrl.StateDict(r)
-	ctx["view"] = "times"
-	ctx["store"] = store
-	files, err := archive.Media(*store)
+	t = cameraTable{signature: signature}
 	if err != nil {
-		ctx["list_err"] = err.Error()
+		t.err = err.Error()
 	}
 	infos := make([]capture.Info, 0, len(files))
-	unread := 0
 	for _, f := range files {
 		info, err := capture.Read(filepath.Join(store.Path, filepath.FromSlash(f.Rel)))
 		if err != nil {
-			unread++
+			t.unread++
 			continue
 		}
 		infos = append(infos, info)
 	}
-	ctx["rows"], ctx["files"], ctx["unread"] = capture.Table(infos, time.Now()), len(infos), unread
+	t.rows, t.files = capture.Table(infos, time.Now()), len(infos)
+	s.mu.Lock()
+	if s.tables == nil {
+		s.tables = map[string]cameraTable{}
+	}
+	s.tables[store.Name] = t
+	s.mu.Unlock()
+	return t
+}
+
+// reviewed is the store's table with each camera's decision, and how many
+// flagged cameras still need one. With no gate configured it is nothing.
+func (s *Server) reviewed(store archive.Store) ([]capture.Row, int) {
+	if s.cfg.Decisions == nil {
+		return nil, 0
+	}
+	return capture.Review(s.table(store).rows, s.cfg.Decisions, store.Name)
+}
+
+func (s *Server) store(name string) *archive.Store {
+	for i := range s.cfg.Stores {
+		if s.cfg.Stores[i].Name == name {
+			return &s.cfg.Stores[i]
+		}
+	}
+	return nil
+}
+
+// timesPage tabulates a store's media files by camera, with the range of
+// their capture times, so that cameras with wrong clocks stand out, and takes
+// the decision for each flagged camera.
+func (s *Server) timesPage(w http.ResponseWriter, r *http.Request) {
+	store := s.store(r.FormValue("store"))
+	if store == nil {
+		http.Error(w, "no such store", http.StatusNotFound)
+		return
+	}
+	t := s.table(*store)
+	ctx := s.ctrl.StateDict(r)
+	ctx["view"] = "times"
+	ctx["store"] = store
+	ctx["list_err"], ctx["files"], ctx["unread"] = t.err, t.files, t.unread
+	ctx["rows"], ctx["gate"] = t.rows, s.cfg.Decisions != nil
+	if s.cfg.Decisions != nil {
+		ctx["rows"], ctx["undecided"] = s.reviewed(*store)
+	}
 	if err := s.ctrl.RenderTemplate(w, ctx); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
+}
+
+var timeLayouts = []string{"2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02 15:04:05", "2006-01-02 15:04"}
+
+func parseTime(s string) (time.Time, error) {
+	for _, layout := range timeLayouts {
+		if t, err := time.Parse(layout, strings.TrimSpace(s)); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("%q is not a date and time", s)
+}
+
+// decide records the decision for one camera of a store.
+func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
+	store := s.store(r.FormValue("store"))
+	if store == nil || s.cfg.Decisions == nil {
+		http.Error(w, "no such store", http.StatusNotFound)
+		return
+	}
+	var row *capture.Row
+	for i, rows := 0, s.table(*store).rows; i < len(rows); i++ {
+		if rows[i].Camera == r.FormValue("camera") {
+			row = &rows[i]
+		}
+	}
+	if row == nil {
+		http.Error(w, "no such camera in the store", http.StatusNotFound)
+		return
+	}
+	dec, err := decisionFrom(r, *row)
+	if err == nil {
+		err = s.cfg.Decisions.Set(store.Name, row.Camera, dec)
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/times?store="+url.QueryEscape(store.Name), http.StatusSeeOther)
+}
+
+// decisionFrom reads the decision form for a camera. "clear" is the zero
+// Decision.
+func decisionFrom(r *http.Request, row capture.Row) (capture.Decision, error) {
+	dec := capture.Decision{Kind: capture.Kind(r.FormValue("kind"))}
+	switch dec.Kind {
+	case "clear":
+		return capture.Decision{}, nil
+	case capture.Accept:
+		return dec, nil
+	case capture.Shift, capture.Spread:
+	default:
+		return dec, fmt.Errorf("unknown decision %q", dec.Kind)
+	}
+	first, err := parseTime(r.FormValue("first"))
+	if err != nil {
+		return dec, err
+	}
+	dec.Offset = strings.TrimSpace(r.FormValue("offset"))
+	if dec.Kind == capture.Shift {
+		if row.First.IsZero() {
+			return dec, errors.New("the camera has no dated photo to shift")
+		}
+		dec.Shift = first.Sub(row.First)
+		return dec, nil
+	}
+	dec.Start = first
+	if step := strings.TrimSpace(r.FormValue("step")); step != "" {
+		secs, err := strconv.ParseFloat(step, 64)
+		if err != nil {
+			return dec, fmt.Errorf("step %q is not a number of seconds", step)
+		}
+		dec.Step = time.Duration(secs * float64(time.Second))
+	}
+	return dec, nil
 }
 
 // cleanupPage lists the PhotoInbox's junk-only folders and remembers the
@@ -398,15 +546,49 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
         Times are as each camera wrote them; a video's time is UTC.
         {{if .unread}}{{.unread}} file(s) could not be opened.{{end}}</p>
       {{if .list_err}}<div class="notification is-danger is-light">{{.list_err}}</div>{{end}}
+      {{if .gate}}
+      {{if .undecided}}
+      <div class="notification is-warning is-light"><strong>{{.undecided}} flagged camera(s) still to decide.</strong>
+        The store cannot be archived until each has a decision.</div>
+      {{else}}
+      <div class="notification is-success is-light"><strong>Ready to archive.</strong> Every flagged camera has a decision.</div>
+      {{end}}
+      <div class="content is-small">
+        <p><strong>Accept</strong>: send the files as they are.
+        <strong>Shift</strong>: give the real time of the camera's first photo; all its photos move by the same amount.
+        <strong>Spread</strong>: give a start time and a step in seconds; its photos get new times in file-name order.
+        A UTC offset is optional and replaces only an offset the file already holds. Store files are never changed:
+        corrected copies are sent.</p>
+      </div>
+      {{end}}
       <table class="table is-narrow is-striped">
-        <thead><tr><th>Camera</th><th class="has-text-right">Files</th><th>First</th><th>Last</th><th>UTC offset</th><th>Flags</th></tr></thead>
+        <thead><tr><th>Camera</th><th class="has-text-right">Files</th><th>First</th><th>Last</th><th>UTC offset</th><th>Flags</th>{{if .gate}}<th>Decision</th>{{end}}</tr></thead>
         {{range .rows}}
-        <tr data-camera="{{.Camera}}" data-files="{{.Files}}">
+        <tr data-camera="{{.Camera}}" data-files="{{.Files}}" data-undecided="{{.Undecided}}">
           <td>{{.Camera}}</td><td class="has-text-right">{{.Files}}</td>
           <td>{{if not .First.IsZero}}{{.First.Format "2006-01-02 15:04:05"}}{{end}}</td>
           <td>{{if not .Last.IsZero}}{{.Last.Format "2006-01-02 15:04:05"}}{{end}}</td>
           <td>{{.Offsets}}</td>
           <td>{{range .Flags}}<span class="tag is-warning is-light mr-1">{{.}}</span>{{end}}</td>
+          {{if $.gate}}<td>
+            {{if .Decision.Kind}}<span class="tag is-success is-light">{{.Decision.Kind}}</span>
+              {{if not .NewFirst.IsZero}}becomes {{.NewFirst.Format "2006-01-02 15:04:05"}} to {{.NewLast.Format "2006-01-02 15:04:05"}}{{end}}
+              {{if .Decision.Offset}}at {{.Decision.Offset}}{{end}}{{end}}
+            {{if or .Flags .Decision.Kind}}
+            <form method="post" action="/times/decide" class="is-flex is-flex-wrap-wrap is-align-items-center mt-1" style="gap:.4rem">
+              <input type="hidden" name="store" value="{{$.store.Name}}"><input type="hidden" name="camera" value="{{.Camera}}">
+              <div class="select is-small"><select name="kind">
+                <option value="accept"{{if eq .Decision.Kind "accept"}} selected{{end}}>accept</option>
+                <option value="shift"{{if eq .Decision.Kind "shift"}} selected{{end}}>shift: first photo really at</option>
+                <option value="spread"{{if eq .Decision.Kind "spread"}} selected{{end}}>spread: start at</option>
+                {{if .Decision.Kind}}<option value="clear">clear the decision</option>{{end}}
+              </select></div>
+              <input class="input is-small" style="width:13rem" type="datetime-local" step="1" name="first" {{if not .NewFirst.IsZero}}value="{{.NewFirst.Format "2006-01-02T15:04:05"}}"{{end}}>
+              <input class="input is-small" style="width:6rem" name="step" placeholder="step, s" {{if .Decision.Step}}value="{{.Decision.Step.Seconds}}"{{end}}>
+              <input class="input is-small" style="width:6rem" name="offset" placeholder="+02:00" value="{{.Decision.Offset}}">
+              <button class="button is-small is-link">Save</button>
+            </form>{{end}}
+          </td>{{end}}
         </tr>
         {{end}}
       </table>
@@ -464,11 +646,12 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
 
       <h2 class="title is-5">Stores</h2>
       {{range .stores}}
-      <div class="box" data-store="{{.Name}}" data-files="{{.Files}}" data-notmedia="{{.NotMedia}}" data-filtered="{{.Filtered}}" data-media="{{.Media}}" data-archived="{{.Archived}}" data-verified="{{.Verified}}" data-unverified="{{.Unverified}}" data-pending="{{.Pending}}">
+      <div class="box" data-store="{{.Name}}" data-files="{{.Files}}" data-notmedia="{{.NotMedia}}" data-filtered="{{.Filtered}}" data-media="{{.Media}}" data-archived="{{.Archived}}" data-verified="{{.Verified}}" data-unverified="{{.Unverified}}" data-undecided="{{.Undecided}}" data-pending="{{.Pending}}">
         <div class="level mb-2">
           <div class="level-left"><div><strong class="is-size-5">{{.Name}}</strong> <code>{{.Path}}</code>
             {{if .Err}}<br><span class="has-text-danger">{{.Err}}</span>{{end}}</div></div>
-          <div class="level-right"><a class="button is-light mr-2" href="/times?store={{.Name}}">Capture times</a>{{if and $.configured (not $.running) .Pending}}
+          <div class="level-right"><a class="button is-light mr-2" href="/times?store={{.Name}}">Capture times</a>{{if and $.configured (not $.running) .Pending .Undecided}}
+            <a class="button is-warning" href="/times?store={{.Name}}">{{.Undecided}} camera(s) to decide</a>{{else if and $.configured (not $.running) .Pending}}
             <form method="post" action="/archive"><input type="hidden" name="store" value="{{.Name}}">
               <button class="button is-link">Archive {{.Pending}} file(s)</button></form>{{else if and $.configured (not $.running) .CanVerify}}
             <form method="post" action="/archive"><input type="hidden" name="store" value="{{.Name}}">

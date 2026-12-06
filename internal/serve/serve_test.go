@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
+	"git.bytestone.uk/hum3/photo-importer/internal/capture"
+	"git.bytestone.uk/hum3/photo-importer/internal/capture/capturetest"
 	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
 )
 
@@ -547,4 +549,105 @@ func TestCaptureTimesOfUnknownStoreIsNotFound(t *testing.T) {
 	if code, _ := f.status(t, "/times?store=nope"); code != http.StatusNotFound {
 		t.Errorf("GET /times?store=nope = %d, want 404", code)
 	}
+}
+
+// gated is a fixture with the capture-time gate on and the given photos in
+// its store.
+func gated(t *testing.T, photos map[string]capturetest.Photo) *fixture {
+	t.Helper()
+	f := newFixture(t, true)
+	for name, p := range photos {
+		if err := os.WriteFile(filepath.Join(f.store.Path, name), p.JPEG(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, err := capture.LoadDecisions(filepath.Join(t.TempDir(), "capture-decisions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.srv.cfg.Decisions = d
+	return f
+}
+
+func TestGateHoldsArchiveUntilEveryFlaggedCameraHasADecision(t *testing.T) {
+	f := gated(t, map[string]capturetest.Photo{
+		"good.jpg":  {Model: "Good", Taken: "2026:08:01 10:00:00", Offset: "+02:00"},
+		"fast1.jpg": {Model: "Fast", Taken: "2073:03:04 04:00:00", Offset: "+02:00"},
+		"fast2.jpg": {Model: "Fast", Taken: "2073:03:04 06:00:00", Offset: "+02:00"},
+	})
+	page := f.page(t)
+	mustContain(t, page, `data-undecided="1"`, "1 camera(s) to decide")
+	if strings.Contains(page, "Archive 3 file(s)") {
+		t.Error("Archive offered while the gate is closed")
+	}
+	if code := f.post(t, "/archive", url.Values{"store": {"phone"}}); code != http.StatusConflict {
+		t.Errorf("POST /archive with the gate closed = %d, want 409", code)
+	}
+	_, times := f.status(t, "/times?store=phone")
+	mustContain(t, times, "1 flagged camera(s) still to decide", `data-camera="Fast" data-files="2" data-undecided="true"`)
+
+	// Deciding: the first Fast photo was really taken on 1 August at 14:00.
+	if code := f.post(t, "/times/decide", url.Values{"store": {"phone"}, "camera": {"Fast"}, "kind": {"shift"}, "first": {"2026-08-01T14:00"}}); code != http.StatusSeeOther {
+		t.Fatalf("POST /times/decide = %d", code)
+	}
+	_, times = f.status(t, "/times?store=phone")
+	mustContain(t, times, "Ready to archive", "2026-08-01 14:00:00", "2026-08-01 16:00:00", `data-undecided="false"`)
+	mustContain(t, f.page(t), `data-undecided="0"`, "Archive 3 file(s)")
+
+	f.post(t, "/archive", url.Values{"store": {"phone"}})
+	f.srv.Wait()
+	mustContain(t, f.page(t), "archived 3 file(s)")
+}
+
+func TestDecisionsCanBeAcceptSpreadOrCleared(t *testing.T) {
+	f := gated(t, map[string]capturetest.Photo{
+		"a.jpg": {Model: "Lost", Taken: "2026:08:03 19:57:16"},
+		"b.jpg": {Model: "Lost", Taken: "2026:08:03 19:57:16"},
+	})
+	decide := func(v url.Values) int {
+		v.Set("store", "phone")
+		v.Set("camera", "Lost")
+		return f.post(t, "/times/decide", v)
+	}
+	if code := decide(url.Values{"kind": {"spread"}, "first": {"2026-08-01T12:00:00"}, "step": {"90"}, "offset": {"+02:00"}}); code != http.StatusSeeOther {
+		t.Fatalf("spread = %d", code)
+	}
+	got, _ := f.srv.cfg.Decisions.Get("phone", "Lost")
+	want := capture.Decision{Kind: capture.Spread, Start: time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC), Step: 90 * time.Second, Offset: "+02:00"}
+	if got != want {
+		t.Errorf("decision = %+v, want %+v", got, want)
+	}
+	_, times := f.status(t, "/times?store=phone")
+	mustContain(t, times, "2026-08-01 12:00:00", "2026-08-01 12:01:30")
+
+	if code := decide(url.Values{"kind": {"accept"}}); code != http.StatusSeeOther {
+		t.Fatalf("accept = %d", code)
+	}
+	if got, _ := f.srv.cfg.Decisions.Get("phone", "Lost"); got.Kind != capture.Accept {
+		t.Errorf("decision = %+v", got)
+	}
+	if code := decide(url.Values{"kind": {"clear"}}); code != http.StatusSeeOther {
+		t.Fatalf("clear = %d", code)
+	}
+	if _, ok := f.srv.cfg.Decisions.Get("phone", "Lost"); ok {
+		t.Error("decision not cleared")
+	}
+	// Refused: no time given, a malformed offset, an unknown camera.
+	for name, v := range map[string]url.Values{
+		"shift with no time": {"kind": {"shift"}},
+		"malformed offset":   {"kind": {"shift"}, "first": {"2026-08-01T12:00"}, "offset": {"two"}},
+		"unknown kind":       {"kind": {"guess"}},
+	} {
+		if code := decide(v); code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", name, code)
+		}
+	}
+	if code := f.post(t, "/times/decide", url.Values{"store": {"phone"}, "camera": {"Nope"}, "kind": {"accept"}}); code != http.StatusNotFound {
+		t.Errorf("unknown camera: %d, want 404", code)
+	}
+}
+
+func TestWithoutDecisionsThereIsNoGate(t *testing.T) {
+	f := newFixture(t, true, "a.jpg") // undated, so flagged; but no gate is configured
+	mustContain(t, f.page(t), "Archive 1 file(s)")
 }

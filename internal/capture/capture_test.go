@@ -1,113 +1,14 @@
 package capture
 
 import (
-	"bytes"
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"git.bytestone.uk/hum3/photo-importer/internal/capture/capturetest"
 )
-
-// tag is one entry of a test TIFF directory.
-type tag struct {
-	id, typ uint16
-	count   uint32
-	data    []byte
-}
-
-func ascii(id uint16, s string) tag {
-	return tag{id, 2, uint32(len(s) + 1), append([]byte(s), 0)}
-}
-
-func long(id uint16, v uint32) tag {
-	return tag{id, 4, 1, binary.LittleEndian.AppendUint32(nil, v)}
-}
-
-func rationals(id uint16, vs ...uint32) tag {
-	var b []byte
-	for _, v := range vs {
-		b = binary.LittleEndian.AppendUint32(b, v)
-		b = binary.LittleEndian.AppendUint32(b, 1)
-	}
-	return tag{id, 5, uint32(len(vs)), b}
-}
-
-// dir lays out a little-endian TIFF directory that starts at offset at.
-func dir(at uint32, tags []tag) []byte {
-	le := binary.LittleEndian
-	b := le.AppendUint16(nil, uint16(len(tags)))
-	extra := at + 2 + 12*uint32(len(tags)) + 4
-	var tail []byte
-	for _, t := range tags {
-		b = le.AppendUint16(b, t.id)
-		b = le.AppendUint16(b, t.typ)
-		b = le.AppendUint32(b, t.count)
-		if len(t.data) <= 4 {
-			b = append(b, append(slices.Clone(t.data), 0, 0, 0, 0)[:4]...)
-			continue
-		}
-		b = le.AppendUint32(b, extra+uint32(len(tail)))
-		tail = append(tail, t.data...)
-	}
-	return append(le.AppendUint32(b, 0), tail...)
-}
-
-// photo describes the metadata of a test JPEG; empty fields are left out.
-type photo struct {
-	make, model, taken, offset, modified string
-	gpsDate                              string
-	gpsTime                              [3]uint32
-}
-
-func (p photo) jpeg() []byte {
-	var exifTags, gpsTags, ifd0 []tag
-	if p.taken != "" {
-		exifTags = append(exifTags, ascii(0x9003, p.taken))
-	}
-	if p.offset != "" {
-		exifTags = append(exifTags, ascii(0x9011, p.offset))
-	}
-	if p.gpsDate != "" {
-		gpsTags = append(gpsTags, rationals(0x0007, p.gpsTime[0], p.gpsTime[1], p.gpsTime[2]), ascii(0x001D, p.gpsDate))
-	}
-	if p.make != "" {
-		ifd0 = append(ifd0, ascii(0x010F, p.make))
-	}
-	if p.model != "" {
-		ifd0 = append(ifd0, ascii(0x0110, p.model))
-	}
-	if p.modified != "" {
-		ifd0 = append(ifd0, ascii(0x0132, p.modified))
-	}
-	build := func(exifAt, gpsAt uint32) []byte {
-		t := slices.Clone(ifd0)
-		if exifTags != nil {
-			t = append(t, long(0x8769, exifAt))
-		}
-		if gpsTags != nil {
-			t = append(t, long(0x8825, gpsAt))
-		}
-		return dir(8, t)
-	}
-	exifAt := 8 + uint32(len(build(0, 0)))
-	exifDir := dir(exifAt, exifTags)
-	gpsAt := exifAt + uint32(len(exifDir))
-	tiff := append([]byte("II*\x00\x08\x00\x00\x00"), build(exifAt, gpsAt)...)
-	tiff = append(tiff, exifDir...)
-	tiff = append(tiff, dir(gpsAt, gpsTags)...)
-
-	app1 := append([]byte("Exif\x00\x00"), tiff...)
-	var b bytes.Buffer
-	b.Write([]byte{0xFF, 0xD8})                 // SOI
-	b.Write([]byte{0xFF, 0xE0, 0, 4, 'J', 'F'}) // an APP0 to skip
-	b.Write([]byte{0xFF, 0xE1})                 // APP1
-	_ = binary.Write(&b, binary.BigEndian, uint16(len(app1)+2))
-	b.Write(app1)
-	b.Write([]byte{0xFF, 0xDA, 0, 2, 1, 2, 3, 0xFF, 0xD9}) // SOS, data, EOI
-	return b.Bytes()
-}
 
 func write(t *testing.T, name string, data []byte) string {
 	t.Helper()
@@ -127,8 +28,8 @@ func at(s string) time.Time {
 }
 
 func TestReadJPEG(t *testing.T) {
-	p := write(t, "a.jpg", photo{make: "samsung", model: "SM-G998B", taken: "2026:07:25 09:23:49", offset: "+02:00",
-		gpsDate: "2026:07:25", gpsTime: [3]uint32{7, 23, 40}}.jpeg())
+	p := write(t, "a.jpg", capturetest.Photo{Make: "samsung", Model: "SM-G998B", Taken: "2026:07:25 09:23:49", Offset: "+02:00",
+		GPSDate: "2026:07:25", GPSTime: [3]uint32{7, 23, 40}}.JPEG())
 	got, err := Read(p)
 	if err != nil {
 		t.Fatal(err)
@@ -141,19 +42,19 @@ func TestReadJPEG(t *testing.T) {
 
 func TestReadJPEGVariants(t *testing.T) {
 	cases := map[string]struct {
-		photo photo
+		photo capturetest.Photo
 		want  Info
 	}{
-		"model repeats the make": {photo{make: "Canon", model: "Canon IXUS 185", taken: "2026:07:31 17:35:35"},
+		"model repeats the make": {capturetest.Photo{Make: "Canon", Model: "Canon IXUS 185", Taken: "2026:07:31 17:35:35"},
 			Info{Camera: "Canon IXUS 185", Taken: at("2026-07-31 17:35:35")}},
-		"only a modified time": {photo{make: "Apple", model: "iPad", modified: "2026:07:16 09:05:09"},
+		"only a modified time": {capturetest.Photo{Make: "Apple", Model: "iPad", Modified: "2026:07:16 09:05:09"},
 			Info{Camera: "Apple iPad", Taken: at("2026-07-16 09:05:09")}},
-		"no metadata at all": {photo{}, Info{Camera: UnknownCamera}},
-		"unparsable time":    {photo{model: "X", taken: "0000:00:00 00:00:00"}, Info{Camera: "X"}},
+		"no metadata at all": {capturetest.Photo{}, Info{Camera: UnknownCamera}},
+		"unparsable time":    {capturetest.Photo{Model: "X", Taken: "0000:00:00 00:00:00"}, Info{Camera: "X"}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			got, err := Read(write(t, "a.JPEG", c.photo.jpeg()))
+			got, err := Read(write(t, "a.JPEG", c.photo.JPEG()))
 			if err != nil || got != c.want {
 				t.Errorf("Read = %+v, %v\nwant   %+v", got, err, c.want)
 			}
@@ -170,23 +71,11 @@ func TestReadFileWithoutEXIF(t *testing.T) {
 	}
 }
 
-// box is an ISO media box.
-func box(kind string, body []byte) []byte {
-	b := binary.BigEndian.AppendUint32(nil, uint32(len(body)+8))
-	return append(append(b, kind...), body...)
-}
-
-func video(creation uint32) []byte {
-	mvhd := append([]byte{0, 0, 0, 0}, binary.BigEndian.AppendUint32(nil, creation)...)
-	mvhd = append(mvhd, make([]byte, 92)...)
-	return slices.Concat(box("ftyp", []byte("isom")), box("mdat", make([]byte, 300)), box("moov", slices.Concat(box("udta", nil), box("mvhd", mvhd))))
-}
-
 func TestReadVideoCreationTime(t *testing.T) {
 	// Seconds from 1904-01-01 to 2026-08-02 01:55:37 UTC.
 	secs := uint32(at("2026-08-02 01:55:37").Unix() + 2082844800)
 	for name, want := range map[string]string{"clip.mp4": "video .mp4", "clip.MOV": "video .mov"} {
-		got, err := Read(write(t, name, video(secs)))
+		got, err := Read(write(t, name, capturetest.Video(secs)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,7 +84,7 @@ func TestReadVideoCreationTime(t *testing.T) {
 		}
 	}
 	// A creation time of zero means the recorder did not set one.
-	if got, _ := Read(write(t, "clip.mp4", video(0))); !got.Taken.IsZero() {
+	if got, _ := Read(write(t, "clip.mp4", capturetest.Video(0))); !got.Taken.IsZero() {
 		t.Errorf("zero creation time read as %v", got.Taken)
 	}
 }
