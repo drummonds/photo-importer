@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
+	"git.bytestone.uk/hum3/photo-importer/internal/capture"
 	"git.bytestone.uk/hum3/photo-importer/internal/config"
 	"git.bytestone.uk/hum3/photo-importer/internal/dedupe"
 	"git.bytestone.uk/hum3/photo-importer/internal/deletions"
@@ -508,13 +509,24 @@ func runServe(args []string) int {
 		fmt.Fprintln(os.Stderr, "archive record:", err)
 		return 1
 	}
-	sc := serve.Config{Record: rec, Library: "not configured (nas.photo_library)"}
+	decisions, err := capture.LoadDecisions(filepath.Join(filepath.Dir(mp), "capture-decisions.json"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "capture decisions:", err)
+		return 1
+	}
+	sc := serve.Config{Record: rec, Decisions: decisions, Library: "not configured (nas.photo_library)"}
+	if cacheRoot, err := os.UserCacheDir(); err == nil {
+		sc.CacheDir = filepath.Join(cacheRoot, "photo-importer", "thumbs")
+	}
 	for _, s := range cfg.PhotoStores() {
 		sc.Stores = append(sc.Stores, archive.Store{Name: s.Name, Path: s.Path, Exclude: s.Exclude})
 	}
 	inbox := nasInbox(cfg)
 	if cfg.NAS.PhotoLibrary != "" {
 		sc.Library = photoinbox.Inbox{Host: inbox.Host, Path: cfg.NAS.PhotoLibrary}.String()
+	}
+	if cfg.NAS.SSH != "" && cfg.NAS.PhotoInbox != "" {
+		sc.Inbox = &inbox
 	}
 	if cfg.NAS.SSH != "" {
 		measure := func(path string) func(context.Context) (int64, error) {
@@ -527,6 +539,18 @@ func runServe(args []string) int {
 	}
 	if cfg.NAS.SSH != "" && cfg.NAS.PhotoInbox != "" && cfg.NAS.ImportCommand != "" {
 		sc.Archiver = &archive.Archiver{Inbox: inbox, ImportCommand: cfg.NAS.ImportCommand, IndexCommand: cfg.NAS.IndexCommand, Record: rec}
+		// Cameras with a shift or spread decision are sent as corrected copies.
+		sc.Archiver.Corrector = func(store archive.Store, rels []string, dir string) (map[string]bool, error) {
+			media, err := archive.Media(store)
+			if err != nil {
+				return nil, err
+			}
+			all := make([]string, len(media))
+			for i, f := range media {
+				all[i] = f.Rel
+			}
+			return decisions.Correct(store.Name, store.Path, all, rels, dir)
+		}
 	}
 	srv, err := serve.New(sc)
 	if err != nil {

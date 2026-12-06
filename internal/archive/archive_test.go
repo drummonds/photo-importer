@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
 )
@@ -218,7 +219,8 @@ func (f *fixture) writeAs(t *testing.T, rel, content string) {
 }
 
 // The fake index hashes whatever the library holds, as PhotoPrism's would.
-const fakeIndex = `sha1sum "$LIBRARY"/*`
+// It prints PhotoPrism's listing: library path;mime;size;SHA-1.
+const fakeIndex = `cd "$LIBRARY" && for f in *; do echo "2024/01/$f;image/jpeg;1 MB;$(sha1sum < "$f" | cut -c1-40)"; done`
 
 // indexed is a fixture whose library already holds one photo, with content
 // "sunset", under PhotoPrism's own name for it.
@@ -363,5 +365,242 @@ func TestMalformedExcludePatternIsReported(t *testing.T) {
 	}
 	if err := (Store{Name: "phone", Exclude: []string{"*-WA[0-9]*", "Screenshots/"}}).Validate(); err != nil {
 		t.Errorf("Validate rejected good patterns: %v", err)
+	}
+}
+
+func TestScanAccountsForEveryFile(t *testing.T) {
+	f := newFixture(t,
+		"Camera/a.jpg", "Camera/b.jpg", "Camera/c.mp4",
+		"IMG-20240219-WA0017.jpg",
+		"notes.txt", ".nomedia", "Camera/.hidden.jpg", "CozyMag/.cache/x.jpg", "CozyMag/.cache/deep/y.bin")
+	f.store.Exclude = []string{"*-WA[0-9]*"}
+	if err := f.rec.Add(f.store, []string{"Camera/a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Scan(f.store, f.rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Files != 9 || st.NotMedia != 5 || st.Filtered != 1 || st.Media != 3 || st.Archived != 1 || len(st.Pending) != 2 {
+		t.Errorf("Files %d, NotMedia %d, Filtered %d, Media %d, Archived %d, Pending %d; want 9, 5, 1, 3, 1, 2",
+			st.Files, st.NotMedia, st.Filtered, st.Media, st.Archived, len(st.Pending))
+	}
+	if st.Files != st.NotMedia+st.Filtered+st.Media || st.Media != st.Archived+len(st.Pending) {
+		t.Error("the numbers do not add up")
+	}
+}
+
+func sha1Of(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "x")
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := sha1File(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sum
+}
+
+func (f *fixture) entry(t *testing.T, rel string) Entry {
+	t.Helper()
+	e, ok := f.rec.Get(f.store, rel)
+	if !ok {
+		t.Fatalf("%s is not in the archive record", rel)
+	}
+	return e
+}
+
+func TestRunRecordsIdentitySourceAndLibraryPath(t *testing.T) {
+	f := indexed(t)
+	at := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	f.arch.Now = func() time.Time { return at }
+	f.writeAs(t, "a.jpg", "sunset") // already in the library
+	f.writeAs(t, "b.jpg", "beach")  // sent; the fake import files it as b.jpg
+
+	if _, err := f.arch.Run(context.Background(), f.store, nil); err != nil {
+		t.Fatal(err)
+	}
+	a, b := f.entry(t, "a.jpg"), f.entry(t, "b.jpg")
+	if a.SHA1 != sha1Of(t, "sunset") || a.LibraryPath != "2024/01/20240101_000000_ABCD.jpg" {
+		t.Errorf("a.jpg recorded as %+v", a)
+	}
+	if b.SHA1 != sha1Of(t, "beach") || b.LibraryPath != "2024/01/b.jpg" {
+		t.Errorf("b.jpg recorded as %+v", b)
+	}
+	if !a.At.Equal(at) || a.Store != "phone" || a.Rel != "a.jpg" || !a.Verified() || !b.Verified() {
+		t.Errorf("a.jpg = %+v, b.jpg = %+v", a, b)
+	}
+
+	// The record survives a reload, line for line.
+	again, err := LoadRecord(f.rec.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := again.Get(f.store, "b.jpg"); got != b {
+		t.Errorf("reloaded %+v, want %+v", got, b)
+	}
+}
+
+func TestSentFileMissingFromIndexIsArchivedButNotVerified(t *testing.T) {
+	f := indexed(t)
+	// This index never changes: it knows only the sunset.
+	f.arch.IndexCommand = `echo "2024/01/s.jpg;image/jpeg;1 MB;` + sha1Of(t, "sunset") + `"`
+	f.writeAs(t, "b.jpg", "beach")
+
+	if _, err := f.arch.Run(context.Background(), f.store, nil); err != nil {
+		t.Fatal(err)
+	}
+	b := f.entry(t, "b.jpg")
+	if b.Verified() || b.SHA1 != sha1Of(t, "beach") {
+		t.Errorf("b.jpg recorded as %+v; want its SHA-1 and no library path", b)
+	}
+	st, _ := Scan(f.store, f.rec)
+	if st.Archived != 1 || st.Verified != 0 {
+		t.Errorf("Archived = %d, Verified = %d; want 1, 0", st.Archived, st.Verified)
+	}
+}
+
+func TestWithoutIndexCommandRecordsSHA1Unverified(t *testing.T) {
+	f := newFixture(t)
+	f.writeAs(t, "b.jpg", "beach")
+	if _, err := f.arch.Run(context.Background(), f.store, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b := f.entry(t, "b.jpg"); b.Verified() || b.SHA1 != sha1Of(t, "beach") {
+		t.Errorf("b.jpg recorded as %+v", b)
+	}
+}
+
+func TestOldOneFieldLinesLoadAsArchivedNotVerified(t *testing.T) {
+	f := newFixture(t, "Camera/a.jpg")
+	if err := os.MkdirAll(filepath.Dir(f.rec.Path()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.rec.Path(), []byte("phone/Camera/a.jpg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := LoadRecord(f.rec.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := Scan(f.store, rec)
+	if st.Archived != 1 || st.Verified != 0 || len(st.Pending) != 0 {
+		t.Errorf("Archived = %d, Verified = %d, Pending = %d; want 1, 0, 0", st.Archived, st.Verified, len(st.Pending))
+	}
+}
+
+func TestRunVerifiesEarlierUnverifiedLines(t *testing.T) {
+	f := indexed(t)
+	f.writeAs(t, "a.jpg", "sunset") // in the library
+	f.writeAs(t, "b.jpg", "beach")  // recorded, but the library does not hold it
+	if err := f.rec.Add(f.store, []string{"a.jpg", "b.jpg", "gone.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var last Progress
+	res, err := f.arch.Run(context.Background(), f.store, func(p Progress) { last = p })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verified != 1 || last.Verified != 1 || res.Archived != 0 {
+		t.Errorf("Verified = %d (progress %d), Archived = %d; want 1, 1, 0", res.Verified, last.Verified, res.Archived)
+	}
+	if a := f.entry(t, "a.jpg"); a.LibraryPath != "2024/01/20240101_000000_ABCD.jpg" || a.SHA1 != sha1Of(t, "sunset") {
+		t.Errorf("a.jpg = %+v", a)
+	}
+	// Nothing was sent: b.jpg stays archived, unverified; gone.jpg is left alone.
+	if got := f.inLibrary(t); len(got) != 1 {
+		t.Errorf("library holds %q", got)
+	}
+	if f.entry(t, "b.jpg").Verified() || f.entry(t, "gone.jpg").Verified() {
+		t.Error("b.jpg or gone.jpg verified without being in the library")
+	}
+	st, _ := Scan(f.store, f.rec)
+	if st.Archived != 2 || st.Verified != 1 {
+		t.Errorf("Archived = %d, Verified = %d; want 2, 1", st.Archived, st.Verified)
+	}
+	if n := len(f.rec.Unverified(f.store)); n != 2 {
+		t.Errorf("Unverified = %d, want 2", n)
+	}
+}
+
+func TestMediaListsWhatBelongsInTheLibrary(t *testing.T) {
+	f := newFixture(t, "Camera/b.jpg", "Camera/a.mp4", "notes.txt", ".nomedia", "IMG-20240219-WA0017.jpg")
+	f.store.Exclude = []string{"*-WA[0-9]*"}
+	got, err := Media(f.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Camera/a.mp4", "Camera/b.jpg"}; !slices.Equal(rels(got), want) {
+		t.Errorf("Media = %q, want %q", rels(got), want)
+	}
+}
+
+func TestRunSendsCorrectedCopiesAndKeepsTheOriginalsIdentity(t *testing.T) {
+	f := indexed(t)
+	f.writeAs(t, "a.jpg", "apple")
+	f.writeAs(t, "b.jpg", "beach")
+	f.arch.Now = func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) }
+	var dirs []string
+	f.arch.Corrector = func(store Store, rels []string, dir string) (map[string]bool, error) {
+		dirs = append(dirs, dir)
+		if !slices.Contains(rels, "b.jpg") {
+			return nil, nil
+		}
+		return map[string]bool{"b.jpg": true}, os.WriteFile(filepath.Join(dir, "b.jpg"), []byte("beach, retimed"), 0o644)
+	}
+
+	if _, err := f.arch.Run(context.Background(), f.store, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The library holds the corrected copy; the store file is as it was.
+	if got, _ := os.ReadFile(filepath.Join(f.library, "b.jpg")); string(got) != "beach, retimed" {
+		t.Errorf("library b.jpg = %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(f.store.Path, "b.jpg")); string(got) != "beach" {
+		t.Errorf("store b.jpg = %q", got)
+	}
+	// The record identifies both what was sent and the original.
+	b := f.entry(t, "b.jpg")
+	if b.SHA1 != sha1Of(t, "beach, retimed") || b.SourceSHA1 != sha1Of(t, "beach") || !b.Verified() {
+		t.Errorf("b.jpg recorded as %+v", b)
+	}
+	if a := f.entry(t, "a.jpg"); a.SHA1 != sha1Of(t, "apple") || a.SourceSHA1 != "" {
+		t.Errorf("a.jpg recorded as %+v", a)
+	}
+	again, _ := LoadRecord(f.rec.Path())
+	if got, _ := again.Get(f.store, "b.jpg"); got != b {
+		t.Errorf("reloaded %+v, want %+v", got, b)
+	}
+	for _, d := range dirs {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Errorf("corrected copies left behind in %s", d)
+		}
+	}
+
+	// A second run finds the corrected copy already in the library.
+	f.rec, _ = LoadRecord(filepath.Join(t.TempDir(), "fresh.txt"))
+	f.arch.Record = f.rec
+	res, err := f.arch.Run(context.Background(), f.store, nil)
+	if err != nil || res.Already != 2 || res.Archived != 0 {
+		t.Errorf("second run: %+v, %v; want both already in the library", res, err)
+	}
+	if b := f.entry(t, "b.jpg"); b.SourceSHA1 != sha1Of(t, "beach") {
+		t.Errorf("second run recorded b.jpg as %+v", b)
+	}
+}
+
+func TestRunStopsWhenCorrectionFails(t *testing.T) {
+	f := newFixture(t, "a.jpg")
+	f.arch.Corrector = func(Store, []string, string) (map[string]bool, error) {
+		return nil, os.ErrPermission
+	}
+	if _, err := f.arch.Run(context.Background(), f.store, nil); err == nil {
+		t.Fatal("want an error")
+	}
+	if len(f.inLibrary(t)) != 0 || f.rec.Len() != 0 {
+		t.Error("files were sent or recorded despite the failed correction")
 	}
 }
