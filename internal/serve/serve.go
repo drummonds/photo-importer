@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"git.bytestone.uk/hum3/lofigui"
 
 	"git.bytestone.uk/hum3/photo-importer/internal/archive"
+	"git.bytestone.uk/hum3/photo-importer/internal/capture"
 	"git.bytestone.uk/hum3/photo-importer/internal/dedupe"
 	"git.bytestone.uk/hum3/photo-importer/internal/favicon"
 	"git.bytestone.uk/hum3/photo-importer/internal/photoinbox"
@@ -149,6 +151,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /archive", s.archive)
 	mux.HandleFunc("POST /cancel", s.cancel)
 	mux.HandleFunc("GET /cleanup", s.cleanupPage)
+	mux.HandleFunc("GET /times", s.timesPage)
 	mux.HandleFunc("POST /cleanup", s.cleanup)
 	favicon.Register(mux)
 	mux.HandleFunc("GET /assets/bulma.min.css", lofigui.ServeBulma)
@@ -264,6 +267,42 @@ func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// timesPage tabulates a store's media files by camera, with the range of
+// their capture times, so that cameras with wrong clocks stand out.
+func (s *Server) timesPage(w http.ResponseWriter, r *http.Request) {
+	var store *archive.Store
+	for i := range s.cfg.Stores {
+		if s.cfg.Stores[i].Name == r.FormValue("store") {
+			store = &s.cfg.Stores[i]
+		}
+	}
+	if store == nil {
+		http.Error(w, "no such store", http.StatusNotFound)
+		return
+	}
+	ctx := s.ctrl.StateDict(r)
+	ctx["view"] = "times"
+	ctx["store"] = store
+	files, err := archive.Media(*store)
+	if err != nil {
+		ctx["list_err"] = err.Error()
+	}
+	infos := make([]capture.Info, 0, len(files))
+	unread := 0
+	for _, f := range files {
+		info, err := capture.Read(filepath.Join(store.Path, filepath.FromSlash(f.Rel)))
+		if err != nil {
+			unread++
+			continue
+		}
+		infos = append(infos, info)
+	}
+	ctx["rows"], ctx["files"], ctx["unread"] = capture.Table(infos, time.Now()), len(infos), unread
+	if err := s.ctrl.RenderTemplate(w, ctx); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
 // cleanupPage lists the PhotoInbox's junk-only folders and remembers the
 // listing, so that a request to remove them removes exactly what was shown.
 func (s *Server) cleanupPage(w http.ResponseWriter, r *http.Request) {
@@ -353,7 +392,26 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
   </nav>
   <section class="section pt-4">
     <div class="container">
-      {{if eq .view "cleanup"}}
+      {{if eq .view "times"}}
+      <h2 class="title is-5">Capture times: {{.store.Name}}</h2>
+      <p class="mb-3"><code>{{.store.Path}}</code> — {{.files}} media file(s) by camera, most files first.
+        Times are as each camera wrote them; a video's time is UTC.
+        {{if .unread}}{{.unread}} file(s) could not be opened.{{end}}</p>
+      {{if .list_err}}<div class="notification is-danger is-light">{{.list_err}}</div>{{end}}
+      <table class="table is-narrow is-striped">
+        <thead><tr><th>Camera</th><th class="has-text-right">Files</th><th>First</th><th>Last</th><th>UTC offset</th><th>Flags</th></tr></thead>
+        {{range .rows}}
+        <tr data-camera="{{.Camera}}" data-files="{{.Files}}">
+          <td>{{.Camera}}</td><td class="has-text-right">{{.Files}}</td>
+          <td>{{if not .First.IsZero}}{{.First.Format "2006-01-02 15:04:05"}}{{end}}</td>
+          <td>{{if not .Last.IsZero}}{{.Last.Format "2006-01-02 15:04:05"}}{{end}}</td>
+          <td>{{.Offsets}}</td>
+          <td>{{range .Flags}}<span class="tag is-warning is-light mr-1">{{.}}</span>{{end}}</td>
+        </tr>
+        {{end}}
+      </table>
+      <p><a href="/">Back to the stores</a></p>
+      {{else if eq .view "cleanup"}}
       {{if .last}}<div class="notification {{if .failed}}is-danger{{else}}is-success{{end}} is-light">{{.last}}</div>{{end}}
       <h2 class="title is-5">PhotoInbox cleanup</h2>
       {{if not .configured}}
@@ -410,7 +468,7 @@ const pageTemplate = `{{define "size"}}<td class="has-text-right">{{if .Shown}}{
         <div class="level mb-2">
           <div class="level-left"><div><strong class="is-size-5">{{.Name}}</strong> <code>{{.Path}}</code>
             {{if .Err}}<br><span class="has-text-danger">{{.Err}}</span>{{end}}</div></div>
-          <div class="level-right">{{if and $.configured (not $.running) .Pending}}
+          <div class="level-right"><a class="button is-light mr-2" href="/times?store={{.Name}}">Capture times</a>{{if and $.configured (not $.running) .Pending}}
             <form method="post" action="/archive"><input type="hidden" name="store" value="{{.Name}}">
               <button class="button is-link">Archive {{.Pending}} file(s)</button></form>{{else if and $.configured (not $.running) .CanVerify}}
             <form method="post" action="/archive"><input type="hidden" name="store" value="{{.Name}}">

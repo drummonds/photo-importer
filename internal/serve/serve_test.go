@@ -517,3 +517,34 @@ func TestNoVerifyButtonWithoutAnIndexCommand(t *testing.T) {
 		t.Error("Verify offered though no index command is configured")
 	}
 }
+
+func (f *fixture) status(t *testing.T, path string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(f.ts.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestCaptureTimesPageListsCamerasOfAStore(t *testing.T) {
+	// Fixture files are zero bytes with no metadata; the clip has no movie header.
+	f := newFixture(t, true, "a.jpg", "b.jpg", "clip.mp4", "notes.txt")
+	mustContain(t, f.page(t), `href="/times?store=phone"`)
+
+	code, page := f.status(t, "/times?store=phone")
+	if code != http.StatusOK {
+		t.Fatalf("GET /times = %d: %s", code, page)
+	}
+	mustContain(t, page, "Capture times", "phone", `data-camera="unknown camera" data-files="2"`,
+		`data-camera="video .mp4" data-files="1"`, "2 undated", "1 undated")
+}
+
+func TestCaptureTimesOfUnknownStoreIsNotFound(t *testing.T) {
+	f := newFixture(t, true, "a.jpg")
+	if code, _ := f.status(t, "/times?store=nope"); code != http.StatusNotFound {
+		t.Errorf("GET /times?store=nope = %d, want 404", code)
+	}
+}

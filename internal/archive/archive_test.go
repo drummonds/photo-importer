@@ -525,3 +525,15 @@ func TestRunVerifiesEarlierUnverifiedLines(t *testing.T) {
 		t.Errorf("Unverified = %d, want 2", n)
 	}
 }
+
+func TestMediaListsWhatBelongsInTheLibrary(t *testing.T) {
+	f := newFixture(t, "Camera/b.jpg", "Camera/a.mp4", "notes.txt", ".nomedia", "IMG-20240219-WA0017.jpg")
+	f.store.Exclude = []string{"*-WA[0-9]*"}
+	got, err := Media(f.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Camera/a.mp4", "Camera/b.jpg"}; !slices.Equal(rels(got), want) {
+		t.Errorf("Media = %q, want %q", rels(got), want)
+	}
+}

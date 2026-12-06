@@ -156,6 +156,18 @@ so the next run carries on from there. Cancel takes effect on this machine at
 once, but an import already started on the NAS runs to its end. Store files
 are never deleted. Only one run happens at a time.
 
+### Capture times by camera
+
+**Capture times** on a store opens a table of its media files by camera: the
+file count, the first and last capture time and the UTC offsets each camera
+wrote. It is there to catch wrong clocks before a store is archived, because
+PhotoPrism files by capture time. A camera is flagged when some of its files
+are undated, a time lies in the future, all its files share one second (an
+export stamped them), it wrote no UTC offset, its offset is not the store's
+commonest, or the GPS time is more than a day from the capture time. Times
+come from JPEG EXIF and from the movie header of MP4 and MOV files; other
+formats count as undated files of an unknown camera. Nothing is changed.
+
 ## PhotoInbox cleanup
 
 PhotoPrism's import moves photos out of the PhotoInbox and leaves their
