@@ -370,3 +370,18 @@ func TestEventWindowIsKeptWithTheDecisions(t *testing.T) {
 		t.Error("cleared window still held")
 	}
 }
+
+func TestDecisionApply(t *testing.T) {
+	taken := at("2073-03-04 04:00:00")
+	shift := Decision{Kind: Shift, Shift: -time.Hour}
+	spread := Decision{Kind: Spread, Start: at("2026-08-01 12:00:00"), Step: 30 * time.Second}
+	if got := shift.Apply(taken, 5); !got.Equal(at("2073-03-04 03:00:00")) {
+		t.Errorf("shift = %v", got)
+	}
+	if got := spread.Apply(taken, 2); !got.Equal(at("2026-08-01 12:01:00")) {
+		t.Errorf("spread = %v", got)
+	}
+	if got := (Decision{Kind: Accept}).Apply(taken, 2); !got.Equal(taken) {
+		t.Errorf("accept = %v", got)
+	}
+}

@@ -123,6 +123,22 @@ func (d Decision) validate() error {
 	return nil
 }
 
+// Apply is the capture time the decision gives a file taken at taken that is
+// number place (from 0) among its camera's correctable files by name.
+func (d Decision) Apply(taken time.Time, place int) time.Time {
+	switch d.Kind {
+	case Shift:
+		return taken.Add(d.Shift)
+	case Spread:
+		return d.Start.Add(time.Duration(place) * d.Step)
+	}
+	return taken
+}
+
+// Correctable reports whether a correction can rewrite the file's capture
+// time: it must be a JPEG whose metadata holds one.
+func Correctable(rel string, i Info) bool { return isJPEG(rel) && !i.Taken.IsZero() }
+
 // corrects reports whether the decision rewrites capture times.
 func (d Decision) corrects() bool { return d.Kind == Shift || d.Kind == Spread }
 
@@ -312,7 +328,7 @@ func (d *Decisions) Correct(store, root string, all, rels []string, dir string) 
 			if err != nil {
 				return nil, err
 			}
-			if decisions[info.Camera].Kind == Spread && !info.Taken.IsZero() {
+			if decisions[info.Camera].Kind == Spread && Correctable(rel, info) {
 				place[rel] = next[info.Camera]
 				next[info.Camera]++
 			}
@@ -329,17 +345,14 @@ func (d *Decisions) Correct(store, root string, all, rels []string, dir string) 
 			return nil, err
 		}
 		dec, ok := decisions[info.Camera]
-		if !ok || info.Taken.IsZero() {
+		if !ok || !Correctable(rel, info) {
 			continue
 		}
-		taken := info.Taken.Add(dec.Shift)
-		if dec.Kind == Spread {
-			n, placed := place[rel]
-			if !placed {
-				return nil, fmt.Errorf("correct %s: not among the store's files", rel)
-			}
-			taken = dec.Start.Add(time.Duration(n) * dec.Step)
+		n, placed := place[rel]
+		if dec.Kind == Spread && !placed {
+			return nil, fmt.Errorf("correct %s: not among the store's files", rel)
 		}
+		taken := dec.Apply(info.Taken, n)
 		data, err := os.ReadFile(src)
 		if err != nil {
 			return nil, err

@@ -1,9 +1,12 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -567,6 +570,7 @@ func gated(t *testing.T, photos map[string]capturetest.Photo) *fixture {
 		t.Fatal(err)
 	}
 	f.srv.cfg.Decisions = d
+	f.srv.cfg.CacheDir = t.TempDir()
 	return f
 }
 
@@ -694,4 +698,84 @@ func TestTimesPageOpensWithTheEventWindowAndSuggestsFixes(t *testing.T) {
 	}
 	_, page = f.status(t, "/times?store=phone")
 	mustContain(t, page, `data-event-set="false"`, "2 flagged camera(s) still to decide")
+}
+
+func realJPEG(t *testing.T, path string) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCameraPhotosPageShowsItsFilesAndCorrectedTimes(t *testing.T) {
+	f := gated(t, map[string]capturetest.Photo{
+		"good.jpg":  {Model: "Good", Taken: "2026:08:01 10:00:00", Offset: "+02:00"},
+		"fast2.jpg": {Model: "Fast", Taken: "2073:03:04 06:00:00", Offset: "+02:00"},
+		"fast1.jpg": {Model: "Fast", Taken: "2073:03:04 04:00:00", Offset: "+02:00"},
+	})
+	_, times := f.status(t, "/times?store=phone")
+	mustContain(t, times, `href="/times/photos?store=phone&amp;camera=Fast"`)
+
+	code, page := f.status(t, "/times/photos?store=phone&camera=Fast")
+	if code != http.StatusOK {
+		t.Fatalf("GET photos = %d: %s", code, page)
+	}
+	mustContain(t, page, `data-photo="fast1.jpg"`, `data-photo="fast2.jpg"`, "2073-03-04 04:00:00",
+		`src="/thumb?store=phone&amp;rel=fast1.jpg"`, `href="/photo?store=phone&amp;rel=fast1.jpg"`)
+	if strings.Contains(page, "good.jpg") || strings.Index(page, `data-photo="fast1.jpg"`) > strings.Index(page, `data-photo="fast2.jpg"`) {
+		t.Error("page lists another camera's file, or not in name order")
+	}
+	if strings.Contains(page, "becomes") {
+		t.Error("corrected time shown with no decision")
+	}
+
+	f.post(t, "/times/decide", url.Values{"store": {"phone"}, "camera": {"Fast"}, "kind": {"spread"}, "first": {"2026-08-01T14:00"}, "step": {"90"}})
+	_, page = f.status(t, "/times/photos?store=phone&camera=Fast")
+	mustContain(t, page, "becomes 2026-08-01 14:00:00", "becomes 2026-08-01 14:01:30")
+
+	if code, _ := f.status(t, "/times/photos?store=phone&camera=Nope"); code != http.StatusNotFound {
+		t.Errorf("unknown camera = %d, want 404", code)
+	}
+}
+
+func TestThumbAndPhotoAreServedOnlyFromTheStore(t *testing.T) {
+	f := gated(t, nil)
+	realJPEG(t, filepath.Join(f.store.Path, "pic.jpg"))
+	if err := os.WriteFile(filepath.Join(f.store.Path, "notes.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) (int, string, []byte) {
+		t.Helper()
+		resp, err := http.Get(f.ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close() //nolint:errcheck
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, resp.Header.Get("Content-Type"), b
+	}
+	code, ctype, body := get("/thumb?store=phone&rel=pic.jpg")
+	if code != http.StatusOK || ctype != "image/jpeg" {
+		t.Fatalf("thumb = %d %s", code, ctype)
+	}
+	if img, err := jpeg.Decode(bytes.NewReader(body)); err != nil || img.Bounds().Dx() > 320 {
+		t.Errorf("thumbnail: %v", err)
+	}
+	want, _ := os.ReadFile(filepath.Join(f.store.Path, "pic.jpg"))
+	if code, _, body := get("/photo?store=phone&rel=pic.jpg"); code != http.StatusOK || !bytes.Equal(body, want) {
+		t.Errorf("photo = %d, %d bytes", code, len(body))
+	}
+	for _, path := range []string{
+		"/photo?store=phone&rel=../outside.jpg", "/thumb?store=phone&rel=/etc/passwd.jpg",
+		"/photo?store=phone&rel=notes.txt", "/photo?store=nope&rel=pic.jpg", "/thumb?store=phone&rel=missing.jpg",
+	} {
+		if code, _, _ := get(path); code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, code)
+		}
+	}
 }
