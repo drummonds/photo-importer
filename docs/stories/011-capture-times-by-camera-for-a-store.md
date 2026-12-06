@@ -1,4 +1,4 @@
-# 011 — Capture times by camera for a store
+# 011 — Capture times by camera for a store (#37)
 
 Status: accepted
 
