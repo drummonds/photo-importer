@@ -169,6 +169,13 @@ commonest, or the GPS time is more than a day from the capture time. Times
 come from JPEG EXIF and from the movie header of MP4 and MOV files; other
 formats count as undated files of an unknown camera.
 
+The page opens with the **event window**: when the event the store covers
+started and finished. It is estimated from the files (the 2nd to 98th
+percentile of the capture times of photos from cameras with no flag) until you
+set it. A photo camera with more than half of its dated photos outside the
+window is flagged `N of M outside the event`; a few stray shots before or
+after are not.
+
 The table is also a gate. Each flagged camera needs a decision, made on that
 page and kept in `~/.local/state/photo-importer/capture-decisions.json`, and
 until every flagged camera of a store has one the store cannot be archived:
@@ -179,6 +186,12 @@ its panel shows how many cameras are left to decide in place of **Archive**.
 | accept | the times are right as written, or cannot be bettered | the store files |
 | shift | the clock was wrong by a fixed amount; you give the real time of the camera's first photo | corrected copies, each time moved by that amount |
 | spread | the times were lost; you give a start time and a step in seconds | corrected copies, timed in file-name order from the start |
+
+The form of a flagged camera with no decision starts filled in with a
+suggestion, which does nothing until saved: spread from the event start, a
+minute apart, when all its photos share one second; shift its first photo to
+the event start when it is dated in the future or outside the event; accept
+otherwise. Put in the real time where you know it.
 
 A corrected copy is the JPEG with its EXIF times overwritten in place, so it
 has the same length and the same image data; the store file is never changed.

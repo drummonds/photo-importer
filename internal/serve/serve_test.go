@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -650,4 +651,47 @@ func TestDecisionsCanBeAcceptSpreadOrCleared(t *testing.T) {
 func TestWithoutDecisionsThereIsNoGate(t *testing.T) {
 	f := newFixture(t, true, "a.jpg") // undated, so flagged; but no gate is configured
 	mustContain(t, f.page(t), "Archive 1 file(s)")
+}
+
+func TestTimesPageOpensWithTheEventWindowAndSuggestsFixes(t *testing.T) {
+	photos := map[string]capturetest.Photo{
+		"late.jpg": {Model: "Late", Taken: "2026:08:09 19:23:00", Offset: "+02:00"},
+		"h1.jpg":   {Model: "Lost", Taken: "2026:08:02 12:00:00", Offset: "+02:00"},
+		"h2.jpg":   {Model: "Lost", Taken: "2026:08:02 12:00:00", Offset: "+02:00"},
+	}
+	// Sixty good photos an hour apart from 1 August 10:00: enough for the
+	// estimate to leave out the one late photo.
+	for i := range 60 {
+		taken := time.Date(2026, 8, 1, 10+i, 0, 0, 0, time.UTC).Format("2006:01:02 15:04:05")
+		photos[fmt.Sprintf("g%02d.jpg", i)] = capturetest.Photo{Model: "Good", Taken: taken, Offset: "+02:00"}
+	}
+	f := gated(t, photos)
+	_, page := f.status(t, "/times?store=phone")
+	// Estimated from Good, the only camera with no flag.
+	mustContain(t, page, `data-event-start="2026-08-01 11:00:00" data-event-end="2026-08-03 21:00:00" data-event-set="false"`,
+		"estimated", "1 of 1 outside the event", "2 flagged camera(s) still to decide",
+		// Late: shift to the event start. Lost: spread from it, a minute apart.
+		`data-camera="Late" data-files="1" data-undecided="true" data-suggested="shift"`,
+		`data-camera="Lost" data-files="2" data-undecided="true" data-suggested="spread"`,
+		`value="2026-08-01T11:00:00"`, `value="60"`)
+
+	// Setting the window to take in the late photo clears its flag.
+	if code := f.post(t, "/times/event", url.Values{"store": {"phone"}, "start": {"2026-08-01T00:00"}, "end": {"2026-08-10T00:00"}}); code != http.StatusSeeOther {
+		t.Fatalf("POST /times/event = %d", code)
+	}
+	_, page = f.status(t, "/times?store=phone")
+	mustContain(t, page, `data-event-start="2026-08-01 00:00:00" data-event-end="2026-08-10 00:00:00" data-event-set="true"`,
+		"1 flagged camera(s) still to decide")
+	if strings.Contains(page, "outside the event") {
+		t.Error("Late still flagged outside the widened window")
+	}
+
+	if code := f.post(t, "/times/event", url.Values{"store": {"phone"}, "start": {"2026-08-10T00:00"}, "end": {"2026-08-01T00:00"}}); code != http.StatusBadRequest {
+		t.Errorf("backwards window = %d, want 400", code)
+	}
+	if code := f.post(t, "/times/event", url.Values{"store": {"phone"}, "clear": {"1"}}); code != http.StatusSeeOther {
+		t.Fatalf("clear = %d", code)
+	}
+	_, page = f.status(t, "/times?store=phone")
+	mustContain(t, page, `data-event-set="false"`, "2 flagged camera(s) still to decide")
 }

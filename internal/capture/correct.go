@@ -131,12 +131,18 @@ func (d Decision) corrects() bool { return d.Kind == Shift || d.Kind == Spread }
 type Decisions struct {
 	path string
 	mu   sync.Mutex
-	by   map[string]map[string]Decision // store name, then camera
+	by   map[string]storeDecisions // by store name
+}
+
+// storeDecisions is what the file holds for one store.
+type storeDecisions struct {
+	Event   *Window             `json:"event,omitempty"` // the set event window, if any
+	Cameras map[string]Decision `json:"cameras,omitempty"`
 }
 
 // LoadDecisions reads the decisions at path. A missing file holds none.
 func LoadDecisions(path string) (*Decisions, error) {
-	d := &Decisions{path: path, by: map[string]map[string]Decision{}}
+	d := &Decisions{path: path, by: map[string]storeDecisions{}}
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return d, nil
@@ -154,8 +160,36 @@ func LoadDecisions(path string) (*Decisions, error) {
 func (d *Decisions) Get(store, camera string) (Decision, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	dec, ok := d.by[store][camera]
+	dec, ok := d.by[store].Cameras[camera]
 	return dec, ok
+}
+
+// Event is the event window set for the store.
+func (d *Decisions) Event(store string) (Window, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if w := d.by[store].Event; w != nil {
+		return *w, true
+	}
+	return Window{}, false
+}
+
+// SetEvent sets the store's event window, on disk first. The zero Window
+// clears it.
+func (d *Decisions) SetEvent(store string, w Window) error {
+	if !w.IsZero() {
+		if err := w.validate(); err != nil {
+			return err
+		}
+	}
+	return d.change(func(next map[string]storeDecisions) {
+		sd := next[store]
+		sd.Event = nil
+		if !w.IsZero() {
+			sd.Event = &w
+		}
+		next[store] = sd
+	})
 }
 
 // Set records the decision for the store's camera, on disk first. The zero
@@ -166,21 +200,32 @@ func (d *Decisions) Set(store, camera string, dec Decision) error {
 			return err
 		}
 	}
+	return d.change(func(next map[string]storeDecisions) {
+		sd := next[store]
+		if dec == (Decision{}) {
+			delete(sd.Cameras, camera)
+		} else {
+			if sd.Cameras == nil {
+				sd.Cameras = map[string]Decision{}
+			}
+			sd.Cameras[camera] = dec
+		}
+		next[store] = sd
+	})
+}
+
+// change applies edit to a copy of the decisions, writes the copy to disk
+// and only then adopts it.
+func (d *Decisions) change(edit func(map[string]storeDecisions)) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	next := map[string]map[string]Decision{}
-	for s, cams := range d.by {
-		next[s] = map[string]Decision{}
-		maps.Copy(next[s], cams)
+	next := map[string]storeDecisions{}
+	for s, sd := range d.by {
+		c := storeDecisions{Event: sd.Event, Cameras: map[string]Decision{}}
+		maps.Copy(c.Cameras, sd.Cameras)
+		next[s] = c
 	}
-	if dec == (Decision{}) {
-		delete(next[store], camera)
-	} else {
-		if next[store] == nil {
-			next[store] = map[string]Decision{}
-		}
-		next[store][camera] = dec
-	}
+	edit(next)
 	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
@@ -200,9 +245,10 @@ func (d *Decisions) Set(store, camera string, dec Decision) error {
 }
 
 // Review marks each row of a store's table with its camera's decision and
-// the range its times will have once corrected, and counts the flagged
-// cameras still without a decision: the gate is open when that is zero.
-func Review(rows []Row, d *Decisions, store string) (reviewed []Row, undecided int) {
+// the range its times will have once corrected, or for a flagged camera
+// without one the suggestion given the event window w, and counts those
+// undecided cameras: the gate is open when that is zero.
+func Review(rows []Row, d *Decisions, store string, w Window) (reviewed []Row, undecided int) {
 	reviewed = slices.Clone(rows)
 	for i := range reviewed {
 		r := &reviewed[i]
@@ -210,6 +256,7 @@ func Review(rows []Row, d *Decisions, store string) (reviewed []Row, undecided i
 		if !ok {
 			if r.Undecided = len(r.Flags) > 0; r.Undecided {
 				undecided++
+				r.Suggestion = Suggest(*r, w)
 			}
 			continue
 		}
@@ -241,7 +288,7 @@ func (d *Decisions) Correct(store, root string, all, rels []string, dir string) 
 	d.mu.Lock()
 	decisions := map[string]Decision{}
 	spreads := false
-	for camera, dec := range d.by[store] {
+	for camera, dec := range d.by[store].Cameras {
 		if dec.corrects() {
 			decisions[camera] = dec
 			spreads = spreads || dec.Kind == Spread

@@ -279,15 +279,20 @@ type Row struct {
 	Undated     int
 	First, Last time.Time // range of the dated files' capture times
 	Offsets     string    // the UTC offsets seen: "+02:00", "none", or each with its count
-	Flags       []string  // what looks wrong, per the story's rules
+	Flags       []string  // what looks wrong, per the stories' rules
+	Outside     int       // dated files outside the event window; set by InWindow
 
 	// Set by Review.
 	Decision          Decision  // the camera's decision; zero Kind if none
+	Suggestion        Decision  // proposed for an undecided camera; zero Kind if none
 	Undecided         bool      // flagged, with no decision
 	NewFirst, NewLast time.Time // the range once corrected; zero if unchanged
 }
 
-const none = "none"
+const (
+	none       = "none"
+	flagFuture = "dated in the future"
+)
 
 // Table groups the files by camera, most files first, and flags cameras
 // whose times look wrong as seen at now.
@@ -338,7 +343,7 @@ func Table(infos []Info, now time.Time) []Row {
 			r.Flags = append(r.Flags, fmt.Sprintf("%d undated", r.Undated))
 		}
 		if future {
-			r.Flags = append(r.Flags, "dated in the future")
+			r.Flags = append(r.Flags, flagFuture)
 		}
 		if dated >= 2 && r.First.Equal(r.Last) {
 			r.Flags = append(r.Flags, "all at the same second")
